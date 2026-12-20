@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# manage_bot.sh — Start / stop / restart / status helper for options_bot.py (cron-safe)
+#
+# Usage:
+#   ./manage_bot.sh start
+#   ./manage_bot.sh stop
+#   ./manage_bot.sh restart
+#   ./manage_bot.sh status
+#
+# Example crontab (runs in IST on Mon-Fri):
+#   CRON_TZ=Asia/Kolkata
+#   10 9  * * 1-5 /home/ujjwal/src/dhanTradehull/manage_bot.sh start
+#   35 15 * * 1-5 /home/ujjwal/src/dhanTradehull/manage_bot.sh stop
+
+set -euo pipefail
+
+# Always resolve paths relative to this script's directory (works safely under cron)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+PYTHON_BIN="${PYTHON_BIN:-$SCRIPT_DIR/.venv/bin/python}"
+BOT_SCRIPT="$SCRIPT_DIR/options_bot.py"
+LOG_DIR="$SCRIPT_DIR/logs"
+PID_FILE="$LOG_DIR/options_bot.pid"
+CONSOLE_LOG="$LOG_DIR/options_bot_console.log"
+MANAGE_LOG="$LOG_DIR/manage_bot.log"
+
+# Force IST so datetime.now() in options_bot.py and strategies matches Indian market hours
+export TZ="Asia/Kolkata"
+export PYTHONUNBUFFERED=1
+
+mkdir -p "$LOG_DIR"
+
+log() {
+    local msg
+    msg="$(date '+%Y-%m-%d %H:%M:%S %Z') | $*"
+    echo "$msg"
+    echo "$msg" >> "$MANAGE_LOG"
+}
+
+is_running() {
+    if [[ ! -f "$PID_FILE" ]]; then
+        return 1
+    fi
+    local pid
+    pid="$(tr -d '[:space:]' < "$PID_FILE")"
+    if [[ -z "$pid" || ! "$pid" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 1
+    fi
+    # Guard against PID reuse after a reboot/crash
+    local cmd
+    cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+    if [[ "$cmd" != *"options_bot.py"* ]]; then
+        return 1
+    fi
+    return 0
+}
+
+find_stray_pids() {
+    pgrep -f "$BOT_SCRIPT" || true
+}
+
+start_bot() {
+    if [[ ! -x "$PYTHON_BIN" ]]; then
+        log "ERROR: Python binary not found or not executable: $PYTHON_BIN"
+        exit 1
+    fi
+    if [[ ! -f "$BOT_SCRIPT" ]]; then
+        log "ERROR: Bot script not found: $BOT_SCRIPT"
+        exit 1
+    fi
+
+    if is_running; then
+        log "INFO: options_bot.py is already running (PID $(cat "$PID_FILE")). Skipping start."
+        exit 0
+    fi
+
+    # Clean up stale PID file if present
+    rm -f "$PID_FILE"
+
+    local stray
+    stray="$(find_stray_pids)"
+    if [[ -n "$stray" ]]; then
+        log "WARN: Found existing options_bot.py process(es) without PID file: $stray. Skipping start."
+        exit 0
+    fi
+
+    log "Starting options_bot.py using $PYTHON_BIN (TZ=$TZ)..."
+    nohup "$PYTHON_BIN" "$BOT_SCRIPT" >> "$CONSOLE_LOG" 2>&1 < /dev/null &
+    local pid=$!
+    echo "$pid" > "$PID_FILE"
+
+    # Brief check to confirm it didn't crash immediately on import/startup
+    sleep 2
+    if kill -0 "$pid" 2>/dev/null; then
+        log "SUCCESS: options_bot.py started (PID $pid). Console log: $CONSOLE_LOG"
+    else
+        rm -f "$PID_FILE"
+        log "ERROR: options_bot.py exited immediately. Check $CONSOLE_LOG"
+        tail -n 20 "$CONSOLE_LOG" || true
+        exit 1
+    fi
+}
+
+stop_pid() {
+    local pid="$1"
+    # Send SIGINT first so options_bot.py catches KeyboardInterrupt and runs tracker.shutdown()
+    log "Stopping options_bot.py (PID $pid) with SIGINT..."
+    kill -INT "$pid" 2>/dev/null || return 0
+
+    for _ in $(seq 1 10); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            log "SUCCESS: options_bot.py (PID $pid) stopped gracefully."
+            return 0
+        fi
+        sleep 1
+    done
+
+    log "WARN: PID $pid still running after 10s; sending SIGTERM..."
+    kill -TERM "$pid" 2>/dev/null || return 0
+    for _ in $(seq 1 5); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            log "SUCCESS: options_bot.py (PID $pid) stopped on SIGTERM."
+            return 0
+        fi
+        sleep 1
+    done
+
+    log "WARN: PID $pid still running; forcing SIGKILL..."
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 1
+    log "SUCCESS: options_bot.py (PID $pid) killed."
+}
+
+stop_bot() {
+    local stopped_any=0
+
+    if is_running; then
+        local pid
+        pid="$(tr -d '[:space:]' < "$PID_FILE")"
+        stop_pid "$pid"
+        stopped_any=1
+    fi
+    rm -f "$PID_FILE"
+
+    # Also stop any stray instance matching the full script path
+    local stray
+    stray="$(find_stray_pids)"
+    if [[ -n "$stray" ]]; then
+        for spid in $stray; do
+            if [[ "$spid" != "$$" ]]; then
+                stop_pid "$spid"
+                stopped_any=1
+            fi
+        done
+    fi
+
+    if [[ "$stopped_any" -eq 0 ]]; then
+        log "INFO: options_bot.py is not running."
+    fi
+}
+
+status_bot() {
+    if is_running; then
+        local pid
+        pid="$(tr -d '[:space:]' < "$PID_FILE")"
+        echo "RUNNING (PID $pid)"
+        ps -p "$pid" -o pid,etime,cmd
+        exit 0
+    fi
+    local stray
+    stray="$(find_stray_pids)"
+    if [[ -n "$stray" ]]; then
+        echo "RUNNING (untracked PID(s): $stray)"
+        exit 0
+    fi
+    echo "STOPPED"
+    exit 1
+}
+
+case "${1:-}" in
+    start)
+        start_bot
+        ;;
+    stop)
+        stop_bot
+        ;;
+    restart)
+        stop_bot
+        sleep 1
+        start_bot
+        ;;
+    status)
+        status_bot
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}" >&2
+        exit 2
+        ;;
+esac
