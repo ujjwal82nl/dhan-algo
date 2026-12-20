@@ -26,6 +26,7 @@ from strategies import (
     OptionLeg, Trade, StrikeSelector, EntryFilter, ExitManager, get_strategy
 )
 import csv_tracker as tracker
+import telegram_notifier as tg
 
 # ── Logging setup ──────────────────────────────────────────────────
 os.makedirs("logs", exist_ok=True)
@@ -46,6 +47,10 @@ def is_market_open():
     now = datetime.now().strftime("%H:%M")
     print (f"Now: {now} | Market Hours: {config.MARKET_OPEN} - {config.MARKET_CLOSE}")
     return config.MARKET_OPEN <= now <= config.MARKET_CLOSE
+
+
+def _current_mode():
+    return "PAPER" if config.PAPER_TRADING else "LIVE"
 
 
 def compute_daily_loss(closed_trades):
@@ -267,6 +272,7 @@ class OptionsBot:
 
         self.open_trades.append(trade)
         tracker.add_open_position(trade)
+        tg.notify_trade_opened(trade, mode=_current_mode())
         logger.info("[%s/%s][%s] Trade opened: %s | Credit Rs.%.0f",
                     instrument, exchange, strategy.NAME,
                     trade.trade_id, trade.total_premium_collected)
@@ -302,6 +308,7 @@ class OptionsBot:
                     self.open_trades.remove(trade)
                     self.closed_trades.append(trade)
                     tracker.close_position(trade, exit_reason=reason)
+                    tg.notify_trade_closed(trade, exit_reason=reason, mode=_current_mode())
                     logger.info("[%s][%s] Closed trade with no open legs: %s | P&L Rs.%.0f",
                                 trade.trade_id, strategy.NAME, reason, trade.pnl)
                 continue
@@ -375,6 +382,14 @@ class OptionsBot:
                             adj_count   = getattr(trade, "adj_count", 1),
                             is_straddle = getattr(trade, "adj_straddle", False),
                         )
+                        tg.notify_adjustment(
+                            trade, closed_leg, new_leg,
+                            adj_count   = getattr(trade, "adj_count", 1),
+                            is_straddle = getattr(trade, "adj_straddle", False),
+                            mode        = _current_mode(),
+                        )
+                    elif not reset_signal:
+                        tg.notify_phase_update(trade, mode=_current_mode())
                     if reset_signal:
                         trade.status = "CLOSED"
                         trade.exit_date = date.today()
@@ -382,6 +397,9 @@ class OptionsBot:
                         self.closed_trades.append(trade)
                         tracker.close_position(
                             trade, exit_reason="straddle_reset_next_expiry"
+                        )
+                        tg.notify_trade_closed(
+                            trade, exit_reason="straddle_reset_next_expiry", mode=_current_mode()
                         )
                         next_idx = reset_signal.get("expiry_index", expiry_idx + 1)
                         logger.info(
@@ -463,6 +481,7 @@ class OptionsBot:
                 self.open_trades.remove(trade)
                 self.closed_trades.append(trade)
                 tracker.close_position(trade, exit_reason=reason)
+                tg.notify_trade_closed(trade, exit_reason=reason, mode=_current_mode())
 
     # ── Daily summary ──────────────────────────────────────────────
 
@@ -506,6 +525,7 @@ class OptionsBot:
                         name, strategy.DESCRIPTION,
                         strategy.get_active_underlyings(self.broker))
         logger.info("=" * 60)
+        tg.notify_bot_started(list(self.strategies.keys()), mode=_current_mode())
 
         while True:
             try:

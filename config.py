@@ -109,3 +109,7 @@ PAPER_TRADING = True
 # ── Logging ───────────────────────────────────────────────────────
 LOG_LEVEL = "INFO"                    # DEBUG | INFO | WARNING | ERROR
 LOG_FILE  = "logs/options_bot.log"
+
+# ── Telegram Notifications ────────────────────────────────────────
+# Reads bot_token and chat_id from `telegram_bot` inside CONFIG_FILE (.env)
+TELEGRAM_ENABLED = True
