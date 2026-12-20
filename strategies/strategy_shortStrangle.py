@@ -23,8 +23,9 @@ logger = logging.getLogger(__name__)
 
 class ShortStrangleStrategy(BaseStrategy):
 
-    NAME        = "shortStrangle"
-    DESCRIPTION = "Delta-based short strangle, no mid-trade adjustment"
+    NAME         = "shortStrangle"
+    DESCRIPTION  = "Delta-based short strangle, no mid-trade adjustment"
+    PRODUCT_TYPE = "MARGIN"
 
     # ── Entry ──────────────────────────────────────────────────────────
 
@@ -34,7 +35,7 @@ class ShortStrangleStrategy(BaseStrategy):
         open_trades = context["open_trades"]
 
         already_in = any(
-            t.instrument == instrument and t.status == "OPEN"
+            t.instrument == instrument and t.strategy == self.NAME and t.status == "OPEN"
             for t in open_trades
         )
         if already_in:
@@ -43,11 +44,11 @@ class ShortStrangleStrategy(BaseStrategy):
 
         ce_candidates = oc[
             (oc["CE Delta"] >= config.TARGET_DELTA - 0.05) &
-            (oc["CE Delta"] <= config.TARGET_DELTA + 0.05)
+            (oc["CE Delta"] <= min(config.TARGET_DELTA + 0.05, config.MAX_DELTA))
         ]
         pe_candidates = oc[
             (oc["PE Delta"].abs() >= config.TARGET_DELTA - 0.05) &
-            (oc["PE Delta"].abs() <= config.TARGET_DELTA + 0.05)
+            (oc["PE Delta"].abs() <= min(config.TARGET_DELTA + 0.05, config.MAX_DELTA))
         ]
 
         if ce_candidates.empty or pe_candidates.empty:

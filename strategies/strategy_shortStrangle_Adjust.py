@@ -35,8 +35,9 @@ ADJUST_THRESHOLD = 0.40
 
 class ShortStrangleAdjustStrategy(BaseStrategy):
 
-    NAME        = STRATEGY_NAME
-    DESCRIPTION = "Short strangle with rolling adjustment on premium imbalance"
+    NAME         = STRATEGY_NAME
+    DESCRIPTION  = "Short strangle with rolling adjustment on premium imbalance"
+    PRODUCT_TYPE = "MARGIN"
 
     @staticmethod
     def _step(instrument):
@@ -49,8 +50,14 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         oc          = context["option_chain"]
         open_trades = context["open_trades"]
 
+        no_entry_day = getattr(config, "STRADDLE_NO_ENTRY_WEEKDAY", 4)
+        if datetime.now().weekday() == no_entry_day:
+            logger.info("[%s][%s] Skipping new entry on blocked weekday (%s)",
+                        instrument, STRATEGY_NAME, datetime.now().strftime("%A"))
+            return None
+
         already_in = any(
-            t.instrument == instrument and t.status == "OPEN"
+            t.instrument == instrument and t.strategy == self.NAME and t.status == "OPEN"
             for t in open_trades
         )
         if already_in:
@@ -60,11 +67,11 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
 
         ce_candidates = oc[
             (oc["CE Delta"] >= config.TARGET_DELTA - 0.05) &
-            (oc["CE Delta"] <= config.TARGET_DELTA + 0.05)
+            (oc["CE Delta"] <= min(config.TARGET_DELTA + 0.05, config.MAX_DELTA))
         ]
         pe_candidates = oc[
             (oc["PE Delta"].abs() >= config.TARGET_DELTA - 0.05) &
-            (oc["PE Delta"].abs() <= config.TARGET_DELTA + 0.05)
+            (oc["PE Delta"].abs() <= min(config.TARGET_DELTA + 0.05, config.MAX_DELTA))
         ]
 
         if ce_candidates.empty or pe_candidates.empty:
@@ -120,11 +127,16 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
 
         collected     = trade.total_premium_collected
         pnl           = trade.pnl
-        profit_target = collected * 0.70
+        profit_target = collected * config.PROFIT_TARGET_PCT
 
-        if pnl >= profit_target:
-            return True, "{}_target_70pct ({:.0f} >= {:.0f})".format(
+        if collected > 0 and pnl >= profit_target:
+            return True, "{}_target_hit ({:.0f} >= {:.0f})".format(
                 STRATEGY_NAME, pnl, profit_target)
+
+        stop_loss_limit = -(collected * config.STOP_LOSS_MULTIPLIER)
+        if collected > 0 and pnl <= stop_loss_limit:
+            return True, "{}_sl_hit ({:.0f} <= {:.0f})".format(
+                STRATEGY_NAME, pnl, stop_loss_limit)
 
         now = datetime.now()
         if now.weekday() == 4 and now.hour == 15 and now.minute >= 16:
@@ -271,7 +283,10 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             new_symbol = broker.get_security_name(new_sec_id)
 
         # ── Exchange for order placement ───────────────────────────────
-        order_exchange = "NFO" if trade.exchange == "INDEX" else trade.exchange
+        order_exchange = (
+            "BFO" if trade.instrument == "SENSEX"
+            else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
+        )
 
         # ── Close profitable leg ───────────────────────────────────────
         logger.info("[%s][%s] Closing profitable %s leg %s @ Rs.%.1f",
@@ -279,7 +294,8 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
                     roll_side, profit_leg.symbol, ltps.get(profit_leg.symbol, 0))
 
         close_order_id = broker.place_buy_order(
-            profit_leg.symbol, profit_leg.quantity, exchange=order_exchange
+            profit_leg.symbol, profit_leg.quantity,
+            exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
         )
         if not close_order_id:
             logger.error("[%s][%s] Failed to close %s leg — aborting adjustment",
@@ -298,7 +314,8 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
                     trade.trade_id, STRATEGY_NAME, roll_side, new_strike, new_ltp)
 
         new_order_id = broker.place_sell_order(
-            new_symbol, profit_leg.quantity, exchange=order_exchange
+            new_symbol, profit_leg.quantity,
+            exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
         )
         if not new_order_id:
             logger.error("[%s][%s] Failed to open new %s leg — adjustment incomplete",
@@ -308,12 +325,8 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         new_fill = broker.get_executed_price(new_order_id, paper_ltp=new_ltp)
         time.sleep(1)
 
-        # ── Replace closed leg in trade.legs ───────────────────────────
-        # Import OptionLeg from the top-level strategies module.
-        # sys.path includes the project root (set by options_bot.py at startup),
-        # so this resolves to strategies.py in the repo root, not this package.
-        import strategies as _strategies
-        OptionLeg = _strategies.OptionLeg
+        # ── Append new leg (retain closed leg so booked P&L is preserved) ─
+        from strategies import OptionLeg
 
         new_leg = OptionLeg(
             symbol        = new_symbol,
@@ -330,7 +343,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             order_id      = new_order_id,
         )
 
-        trade.legs = [l for l in trade.legs if l is not profit_leg] + [new_leg]
+        trade.legs.append(new_leg)
         trade.adj_count += 1
 
         # ── Recalculate threshold from all currently open legs ─────────
@@ -363,10 +376,12 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         ltps   = context["ltps"]
         broker = context["broker"]
 
-        order_exchange = "NFO" if trade.exchange == "INDEX" else trade.exchange
+        order_exchange = (
+            "BFO" if trade.instrument == "SENSEX"
+            else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
+        )
         no_entry_day   = getattr(config, "STRADDLE_NO_ENTRY_WEEKDAY", 4)
-        #is_blocked_day = (datetime.now().weekday() == no_entry_day)
-        is_blocked_day = True  # BLOCK ALL RE-ENTRIES for now, to avoid confusion during testing
+        is_blocked_day = (datetime.now().weekday() == no_entry_day)
 
         logger.info(
             "[%s][%s] Straddle reset: closing all %d open leg(s)%s",
@@ -380,7 +395,8 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             if leg.status != "OPEN":
                 continue
             order_id = broker.place_buy_order(
-                leg.symbol, leg.quantity, exchange=order_exchange
+                leg.symbol, leg.quantity,
+                exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
             )
             if order_id:
                 leg.exit_premium = broker.get_executed_price(

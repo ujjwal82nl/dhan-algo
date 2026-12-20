@@ -49,7 +49,8 @@ def is_market_open():
 
 
 def compute_daily_loss(closed_trades):
-    today_closed = [t for t in closed_trades if t.entry_date == date.today()]
+    today = date.today()
+    today_closed = [t for t in closed_trades if (t.exit_date or t.entry_date) == today]
     return sum(max(0, -t.pnl) for t in today_closed)
 
 
@@ -77,7 +78,7 @@ class OptionsBot:
         logger.info(
             "OptionsBot initialised — strategy: %s | instruments: %s",
             self.strategy.NAME,
-            list(config.INSTRUMENTS.keys()),
+            [item[0] for item in self.strategy.get_active_underlyings(self.broker)],
         )
 
     def show_open_positions(self, trade, ltp_map):
@@ -94,9 +95,12 @@ class OptionsBot:
         table_data = []
         for leg in open_legs:
             # Use .get() to avoid crashes if a symbol is missing from the map
-            ltp = ltp_map.get(leg.symbol, 0.0)
-            #pnl = (leg.entry_price - ltp) * leg.quantity if leg.txn == "SELL" else (ltp - leg.entry_price) * leg.quantity
-            pnl = (leg.entry_price - ltp) * leg.quantity
+            ltp = ltp_map.get(leg.symbol, leg.entry_price)
+            pnl = (
+                (leg.entry_price - ltp) * leg.quantity
+                if leg.transaction == "SELL"
+                else (ltp - leg.entry_price) * leg.quantity
+            )
             
             table_data.append([
                 leg.symbol, 
@@ -150,7 +154,7 @@ class OptionsBot:
 
         daily_loss = compute_daily_loss(self.closed_trades)
         ef = EntryFilter(self.open_trades, daily_loss)
-        ok, reason = ef.can_enter(instrument, config.MIN_PREMIUM)
+        ok, reason = ef.can_enter(instrument, self.strategy.NAME)
         if not ok:
             logger.info("[%s] SKIP: %s", instrument, reason)
             return
@@ -174,11 +178,14 @@ class OptionsBot:
             return
 
         trade = Trade(
-            trade_id   = self._make_trade_id(instrument),
-            instrument = instrument,
-            exchange   = exchange,            # ← stored on Trade
-            strategy   = self.strategy.NAME,
+            trade_id     = self._make_trade_id(instrument),
+            instrument   = instrument,
+            exchange     = exchange,            # ← stored on Trade
+            strategy     = self.strategy.NAME,
+            expiry_index = idx,
         )
+
+        strategy_product_type = getattr(self.strategy, "PRODUCT_TYPE", None)
 
         for leg_def in signal.legs:
             sec_id = leg_def["security_id"]
@@ -186,16 +193,19 @@ class OptionsBot:
             qty    = leg_def["lots"] * lot_size
             ltp    = leg_def.get("ltp", 0.0)
             txn    = leg_def["transaction"]   # "SELL" or "BUY"
+            ttype  = leg_def.get("trade_type") or strategy_product_type
 
             # Order placement: exchange for F&O legs is the instrument's own exchange.
-            # INDEX options trade on NFO; MCX options trade on MCX.
-            order_exchange = "NFO" if exchange == "INDEX" else exchange
+            # INDEX options trade on NFO (or BFO for SENSEX); MCX options trade on MCX.
+            order_exchange = "BFO" if instrument == "SENSEX" else ("NFO" if exchange == "INDEX" else exchange)
             if txn == "SELL":
                 order_id = self.broker.place_sell_order(symbol, qty,
-                                                        exchange=order_exchange)
+                                                        exchange=order_exchange,
+                                                        trade_type=ttype)
             else:
                 order_id = self.broker.place_buy_order(symbol, qty,
-                                                       exchange=order_exchange)
+                                                       exchange=order_exchange,
+                                                       trade_type=ttype)
             time.sleep(1)
 
             if not order_id:
@@ -223,6 +233,7 @@ class OptionsBot:
                 entry_price   = fill,
                 entry_premium = fill * qty,
                 order_id      = order_id,
+                role          = leg_def.get("role", ""),
             ))
 
         self.open_trades.append(trade)
@@ -241,19 +252,45 @@ class OptionsBot:
                 continue
 
             symbols = [leg.symbol for leg in trade.legs if leg.status == "OPEN"]
-            ltps    = self.broker.get_ltp(symbols)
+            if not symbols:
+                should_exit, reason = self.strategy.exit_criteria({
+                    "trade":        trade,
+                    "ltps":         {},
+                    "instrument":   trade.instrument,
+                    "exchange":     trade.exchange,
+                    "atm_strike":   0,
+                    "option_chain": None,
+                    "broker":       self.broker,
+                })
+                if should_exit:
+                    trade.status = "CLOSED"
+                    trade.exit_date = date.today()
+                    self.open_trades.remove(trade)
+                    self.closed_trades.append(trade)
+                    tracker.close_position(trade, exit_reason=reason)
+                    logger.info("[%s][%s] Closed trade with no open legs: %s | P&L Rs.%.0f",
+                                trade.trade_id, self.strategy.NAME, reason, trade.pnl)
+                continue
+
+            ltps = self.broker.get_ltp(symbols)
             if not ltps:
                 logger.warning("[%s] LTP unavailable — skipping cycle", trade.trade_id)
                 continue
 
-            # Option chain refresh: use exchange stored on the Trade object
+            # Option chain refresh: match the trade's own expiry when available
             oc         = None
             atm_strike = 0
+            expiry_idx = trade.expiry_index if trade.expiry_index is not None else config.EXPIRY_INDEX
             try:
+                if trade.legs and trade.legs[0].expiry:
+                    exp_list = self.broker.get_expiry_list(trade.instrument, trade.exchange)
+                    if isinstance(exp_list, list) and trade.legs[0].expiry in exp_list:
+                        expiry_idx = exp_list.index(trade.legs[0].expiry)
+                        trade.expiry_index = expiry_idx
                 result = self.broker.get_option_chain(
                     underlying  = trade.instrument,
                     exchange    = trade.exchange,   # ← from Trade, not hardcoded
-                    expiry      = config.EXPIRY_INDEX,
+                    expiry      = expiry_idx,
                     num_strikes = config.NUM_STRIKES,
                 )
                 if result is None or result[1] is None or result[1].empty:
@@ -304,6 +341,7 @@ class OptionsBot:
                     # then optionally re-enter on the next expiry.
                     if reset_signal:
                         trade.status = "CLOSED"
+                        trade.exit_date = date.today()
                         self.open_trades.remove(trade)
                         self.closed_trades.append(trade)
                         tracker.close_position(
@@ -358,7 +396,8 @@ class OptionsBot:
                 continue
 
             # Close all open legs
-            order_exchange = "NFO" if trade.exchange == "INDEX" else trade.exchange
+            order_exchange = "BFO" if trade.instrument == "SENSEX" else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
+            strategy_product_type = getattr(self.strategy, "PRODUCT_TYPE", None)
 
             # Close transaction is always the opposite of the entry transaction:
             # SELL leg → BUY to close  |  BUY leg → SELL to close
@@ -367,13 +406,22 @@ class OptionsBot:
                 if leg.status == "OPEN":
                     close_txn = "BUY" if leg.transaction == "SELL" else "SELL"
                     if close_txn == "BUY":
-                        order_id = self.broker.place_buy_order(leg.symbol, leg.quantity, exchange=order_exchange)
+                        order_id = self.broker.place_buy_order(
+                            leg.symbol, leg.quantity,
+                            exchange=order_exchange, trade_type=strategy_product_type,
+                        )
                     else:
-                        order_id = self.broker.place_sell_order(leg.symbol, leg.quantity, exchange=order_exchange)
+                        order_id = self.broker.place_sell_order(
+                            leg.symbol, leg.quantity,
+                            exchange=order_exchange, trade_type=strategy_product_type,
+                        )
 
                     if order_id:
-                        leg.exit_premium = ltps.get(leg.symbol, leg.entry_premium)
-                        leg.status       = "CLOSED"
+                        leg.exit_premium = self.broker.get_executed_price(
+                            order_id,
+                            paper_ltp=ltps.get(leg.symbol, leg.entry_price),
+                        )
+                        leg.status = "CLOSED"
                     else:
                         all_closed = False
                         logger.error("Failed to close leg %s", leg.symbol)
@@ -381,6 +429,7 @@ class OptionsBot:
 
             if all_closed:
                 trade.status = "CLOSED"
+                trade.exit_date = date.today()
                 self.open_trades.remove(trade)
                 self.closed_trades.append(trade)
                 tracker.close_position(trade, exit_reason=reason)
@@ -388,8 +437,9 @@ class OptionsBot:
     # ── Daily summary ──────────────────────────────────────────────
 
     def update_daily(self):
-        today_closed = [t for t in self.closed_trades if t.entry_date == date.today()]
-        today_opened = [t for t in self.open_trades   if t.entry_date == date.today()]
+        today = date.today()
+        today_closed = [t for t in self.closed_trades if (t.exit_date or t.entry_date) == today]
+        today_opened = [t for t in self.open_trades   if t.entry_date == today]
         if not today_closed:
             return
         gross  = sum(t.total_premium_collected for t in today_closed)
@@ -412,7 +462,7 @@ class OptionsBot:
         logger.info("  Options Selling Bot STARTED")
         logger.info("  Mode        : %s",
                     "*** PAPER TRADING ***" if config.PAPER_TRADING else "LIVE")
-        logger.info("  Instruments : %s", config.INSTRUMENTS)
+        logger.info("  Active Instruments : %s", self.strategy.get_active_underlyings(self.broker))
         logger.info("  Strategy    : %s — %s",
                     self.strategy.NAME, self.strategy.DESCRIPTION)
         logger.info("  Profit Tgt  : %.0f%% | SL: %.1fx",
@@ -426,8 +476,8 @@ class OptionsBot:
                     time.sleep(60)
                     continue
 
-                # Iterate over the dict — gives (instrument, exchange) pairs
-                for instrument, exchange in config.INSTRUMENTS.items():
+                # Iterate over the strategy-defined active underlyings
+                for instrument, exchange in self.strategy.get_active_underlyings(self.broker):
                     self.try_entry(instrument, exchange)
 
                 self.monitor_exits()

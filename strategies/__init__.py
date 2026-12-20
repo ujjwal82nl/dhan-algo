@@ -26,24 +26,27 @@ class OptionLeg:
     transaction:   str          # SELL | BUY  ← new field
     lots:          int
     quantity:      int          # lots * lot_size
-    entry_price:   float        # price per unit at which the leg was executed (positive for SELL, negative for BUY)
-    entry_premium: float        # per-unit fill price
+    entry_price:   float        # positive per-unit fill price at execution
+    entry_premium: float        # total Rs. premium (entry_price * quantity)
     entry_time:    datetime           = field(default_factory=datetime.now)
     exit_premium:  Optional[float]    = None   # per-unit exit price
     exit_time:     Optional[datetime] = None
     order_id:      str                = ""
     status:        str                = "OPEN"   # OPEN | CLOSED | EXPIRED
+    role:          str                = ""       # optional strategy role (e.g. hedge_ce, short_ce)
 
 
 @dataclass
 class Trade:
-    trade_id:   str
-    instrument: str
-    exchange:   str
-    strategy:   str
-    legs:       List[OptionLeg] = field(default_factory=list)
-    status:     str             = "OPEN"
-    entry_date: date            = field(default_factory=date.today)
+    trade_id:     str
+    instrument:   str
+    exchange:     str
+    strategy:     str
+    legs:         List[OptionLeg] = field(default_factory=list)
+    status:       str             = "OPEN"
+    entry_date:   date            = field(default_factory=date.today)
+    exit_date:    Optional[date]  = None
+    expiry_index: Optional[int]   = None
 
     @property
     def total_premium_collected(self):
@@ -61,13 +64,15 @@ class Trade:
     @property
     def current_premium(self):
         """
-        Current mark-to-market cost to close all open legs.
-        SELL legs: cost to buy back  = exit_premium (or entry) * quantity
-        BUY  legs: value received    = exit_premium (or entry) * quantity
+        Current mark-to-market cost to close all legs (including already-closed legs
+        at their realized exit price, so booked P&L is preserved).
+        SELL legs: cost to buy back  = (exit_premium or entry_price) * quantity
+        BUY  legs: value received    = (exit_premium or entry_price) * quantity
         """
         total = 0.0
         for leg in self.legs:
-            price = (leg.exit_premium or leg.entry_premium) * leg.quantity
+            unit_price = leg.exit_premium if leg.exit_premium is not None else leg.entry_price
+            price = unit_price * leg.quantity
             total += price if leg.transaction == "SELL" else -price
         return total
 

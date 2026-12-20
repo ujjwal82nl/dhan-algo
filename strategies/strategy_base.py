@@ -55,6 +55,16 @@ class BaseStrategy(ABC):
 
     NAME: str        = "base"
     DESCRIPTION: str = ""
+    UNDERLYINGS      = [("NIFTY", "INDEX")]
+
+    def get_active_underlyings(self, broker):
+        """
+        Return the list of (instrument, exchange) pairs that this strategy
+        wants to trade/scan in the current cycle.
+
+        Defaults to [("NIFTY", "INDEX")].
+        """
+        return self.UNDERLYINGS
 
     @abstractmethod
     def entry_criteria(self, context: dict) -> Optional[EntrySignal]:

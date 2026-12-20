@@ -18,6 +18,7 @@ NOTE on premium semantics
 
 import os
 import csv
+import json
 import logging
 from datetime import datetime, date
 from pathlib import Path
@@ -38,7 +39,8 @@ OPEN_COLS = [
     "trade_id", "date", "instrument", "exchange", "strategy",
     "ce_symbol", "ce_strike", "ce_lots", "ce_transaction", "ce_entry_price", "ce_entry_premium",
     "pe_symbol", "pe_strike", "pe_lots", "pe_transaction", "pe_entry_price", "pe_entry_premium",
-    "total_credit", "expiry", "status", "mode",
+    "total_credit", "expiry", "expiry_index", "status", "mode",
+    "legs_json", "meta_json",
 ]
 
 HISTORY_COLS = [
@@ -46,7 +48,7 @@ HISTORY_COLS = [
     "ce_symbol", "ce_strike", "ce_entry_price", "ce_entry_premium", "ce_exit_premium",
     "pe_symbol", "pe_strike", "pe_entry_price", "pe_entry_premium", "pe_exit_premium",
     "total_lots", "credit_collected", "exit_cost",
-    "pnl", "pnl_pct", "exit_reason", "days_held",
+    "pnl", "pnl_pct", "exit_reason", "days_held", "legs_json",
 ]
 
 DAILY_COLS = [
@@ -101,19 +103,75 @@ def create_tracker():
 def shutdown():
     logger.info("CSV tracker shutdown (files already on disk).")
 
+# ── Serialization helpers ──────────────────────────────────────────────
+
+_PERSISTED_TRADE_META = (
+    "adj_entry_premium", "adj_count", "adj_ce_strike_low", "adj_pe_strike_high", "adj_straddle",
+    "iss_phase", "iss_phase2_done", "iss_phase3_done", "iss_squared_off",
+    "iss_short_ce_sl_id", "iss_short_pe_sl_id",
+)
+
+def _serialize_legs(trade):
+    payload = []
+    for leg in trade.legs:
+        payload.append({
+            "symbol":        leg.symbol,
+            "instrument":    leg.instrument,
+            "exchange":      leg.exchange,
+            "expiry":        leg.expiry,
+            "strike":        leg.strike,
+            "option_type":   leg.option_type,
+            "transaction":   leg.transaction,
+            "lots":          leg.lots,
+            "quantity":      leg.quantity,
+            "entry_price":   leg.entry_price,
+            "entry_premium": leg.entry_premium,
+            "exit_premium":  leg.exit_premium,
+            "order_id":      leg.order_id,
+            "status":        leg.status,
+            "role":          getattr(leg, "role", ""),
+        })
+    return json.dumps(payload)
+
+def _serialize_meta(trade):
+    meta = {}
+    for key in _PERSISTED_TRADE_META:
+        if hasattr(trade, key):
+            meta[key] = getattr(trade, key)
+    return json.dumps(meta)
+
+def _compute_signed_totals(trade):
+    """Signed total credit collected, total exit/MTM cost, and P&L across all legs."""
+    total_credit = float(trade.total_premium_collected)
+    total_exit = float(trade.current_premium)
+    pnl = total_credit - total_exit
+    return total_credit, total_exit, pnl
+
+def _pick_summary_legs(trade, prefer_open=True):
+    """Pick representative CE/PE legs for legacy flat columns."""
+    ce_legs = [l for l in trade.legs if l.option_type == "CE"]
+    pe_legs = [l for l in trade.legs if l.option_type == "PE"]
+    if prefer_open:
+        ce_leg = next((l for l in reversed(ce_legs) if l.status == "OPEN"), ce_legs[-1] if ce_legs else None)
+        pe_leg = next((l for l in reversed(pe_legs) if l.status == "OPEN"), pe_legs[-1] if pe_legs else None)
+    else:
+        ce_leg = ce_legs[-1] if ce_legs else None
+        pe_leg = pe_legs[-1] if pe_legs else None
+    return ce_leg, pe_leg
+
 # ── Open positions ─────────────────────────────────────────────────────
 
 def add_open_position(trade):
     """Write a new row to open_positions.csv for a freshly opened trade."""
     _ensure_data_dir()
 
-    ce_leg = next((l for l in trade.legs if l.option_type == "CE"), None)
-    pe_leg = next((l for l in trade.legs if l.option_type == "PE"), None)
+    ce_leg, pe_leg = _pick_summary_legs(trade, prefer_open=True)
 
     def _attr(leg, attr, default=0):
         return getattr(leg, attr, default) if leg else default
 
     expiry = _attr(ce_leg or pe_leg, "expiry", "")
+    total_credit, _, _ = _compute_signed_totals(trade)
 
     new_row = {
         "trade_id":         trade.trade_id,
@@ -124,45 +182,42 @@ def add_open_position(trade):
         "ce_symbol":        _attr(ce_leg, "symbol", ""),
         "ce_strike":        _attr(ce_leg, "strike"),
         "ce_lots":          _attr(ce_leg, "lots"),
-        "ce_transaction":   _attr(ce_leg, "transaction", "SELL"),   # ← new
+        "ce_transaction":   _attr(ce_leg, "transaction", "SELL"),
         "ce_entry_price":   round(_attr(ce_leg, "entry_price"),   2),
         "ce_entry_premium": round(_attr(ce_leg, "entry_premium"), 2),
         "pe_symbol":        _attr(pe_leg, "symbol", ""),
         "pe_strike":        _attr(pe_leg, "strike"),
         "pe_lots":          _attr(pe_leg, "lots"),
-        "pe_transaction":   _attr(pe_leg, "transaction", "SELL"),   # ← new
+        "pe_transaction":   _attr(pe_leg, "transaction", "SELL"),
         "pe_entry_price":   round(_attr(pe_leg, "entry_price"),   2),
         "pe_entry_premium": round(_attr(pe_leg, "entry_premium"), 2),
-        "total_credit":     round(
-            _attr(ce_leg, "entry_premium") + _attr(pe_leg, "entry_premium"), 2
-        ),
-        "expiry":  expiry,
-        "status":  "OPEN",
-        "mode":    "PAPER" if config.PAPER_TRADING else "LIVE",
+        "total_credit":     round(total_credit, 2),
+        "expiry":           expiry,
+        "expiry_index":     "" if getattr(trade, "expiry_index", None) is None else trade.expiry_index,
+        "status":           "OPEN",
+        "mode":             "PAPER" if config.PAPER_TRADING else "LIVE",
+        "legs_json":        _serialize_legs(trade),
+        "meta_json":        _serialize_meta(trade),
     }
 
     rows = _read_csv(OPEN_FILE)
     rows = [r for r in rows if r.get("trade_id") != trade.trade_id]
     rows.append(new_row)
     _write_csv(OPEN_FILE, rows, OPEN_COLS)
-    logger.info("CSV: open position added — %s", trade.trade_id)
+    logger.info("CSV: open position added — %s (%d leg(s))", trade.trade_id, len(trade.legs))
 
 
 def update_open_position(trade):
-    """Rewrite the open_positions.csv row after a leg adjustment."""
+    """Rewrite the open_positions.csv row after a leg adjustment or phase transition."""
     _ensure_data_dir()
 
-    ce_leg = next(
-        (l for l in trade.legs if l.option_type == "CE" and l.status == "OPEN"), None
-    )
-    pe_leg = next(
-        (l for l in trade.legs if l.option_type == "PE" and l.status == "OPEN"), None
-    )
+    ce_leg, pe_leg = _pick_summary_legs(trade, prefer_open=True)
 
     def _attr(leg, attr, default=0):
         return getattr(leg, attr, default) if leg else default
 
     expiry = _attr(ce_leg or pe_leg, "expiry", "")
+    total_credit, _, _ = _compute_signed_totals(trade)
 
     rows = _read_csv(OPEN_FILE)
     for row in rows:
@@ -171,23 +226,24 @@ def update_open_position(trade):
             row["ce_symbol"]        = _attr(ce_leg, "symbol", "")
             row["ce_strike"]        = _attr(ce_leg, "strike")
             row["ce_lots"]          = _attr(ce_leg, "lots")
-            row["ce_transaction"]   = _attr(ce_leg, "transaction", "SELL")   # ← new
+            row["ce_transaction"]   = _attr(ce_leg, "transaction", "SELL")
             row["ce_entry_price"]   = round(_attr(ce_leg, "entry_price"),   2)
             row["ce_entry_premium"] = round(_attr(ce_leg, "entry_premium"), 2)
             row["pe_symbol"]        = _attr(pe_leg, "symbol", "")
             row["pe_strike"]        = _attr(pe_leg, "strike")
             row["pe_lots"]          = _attr(pe_leg, "lots")
-            row["pe_transaction"]   = _attr(pe_leg, "transaction", "SELL")   # ← new
+            row["pe_transaction"]   = _attr(pe_leg, "transaction", "SELL")
             row["pe_entry_price"]   = round(_attr(pe_leg, "entry_price"),   2)
             row["pe_entry_premium"] = round(_attr(pe_leg, "entry_premium"), 2)
-            row["total_credit"]     = round(
-                _attr(ce_leg, "entry_premium") + _attr(pe_leg, "entry_premium"), 2
-            )
-            row["expiry"] = expiry
+            row["total_credit"]     = round(total_credit, 2)
+            row["expiry"]           = expiry
+            row["expiry_index"]     = "" if getattr(trade, "expiry_index", None) is None else trade.expiry_index
+            row["legs_json"]        = _serialize_legs(trade)
+            row["meta_json"]        = _serialize_meta(trade)
             break
 
     _write_csv(OPEN_FILE, rows, OPEN_COLS)
-    logger.info("CSV: open position updated after adjustment — %s", trade.trade_id)
+    logger.info("CSV: open position updated — %s (%d leg(s))", trade.trade_id, len(trade.legs))
 
 
 def close_position(trade, exit_reason=""):
@@ -197,50 +253,46 @@ def close_position(trade, exit_reason=""):
     rows = _read_csv(OPEN_FILE)
     for row in rows:
         if row.get("trade_id") == trade.trade_id:
-            row["status"] = "CLOSED"
+            row["status"]    = "CLOSED"
+            row["legs_json"] = _serialize_legs(trade)
+            row["meta_json"] = _serialize_meta(trade)
     _write_csv(OPEN_FILE, rows, OPEN_COLS)
 
-    ce_leg = next((l for l in trade.legs if l.option_type == "CE"), None)
-    pe_leg = next((l for l in trade.legs if l.option_type == "PE"), None)
+    ce_leg, pe_leg = _pick_summary_legs(trade, prefer_open=False)
 
     def _attr(leg, attr, default=0):
         return getattr(leg, attr, default) if leg else default
 
-    ce_entry = _attr(ce_leg, "entry_premium")
-    pe_entry = _attr(pe_leg, "entry_premium")
-    ce_exit  = (_attr(ce_leg, "exit_premium") or 0) * _attr(ce_leg, "quantity")
-    pe_exit  = (_attr(pe_leg, "exit_premium") or 0) * _attr(pe_leg, "quantity")
-
-    total_credit = ce_entry + pe_entry
-    total_exit   = ce_exit  + pe_exit
-    pnl          = total_credit - total_exit
-    pnl_pct      = round(pnl / total_credit, 4) if total_credit else 0
-    days_held    = (date.today() - trade.entry_date).days
+    total_credit, total_exit, pnl = _compute_signed_totals(trade)
+    pnl_pct   = round(pnl / abs(total_credit), 4) if total_credit else 0
+    exit_dt   = getattr(trade, "exit_date", None) or date.today()
+    days_held = (exit_dt - trade.entry_date).days
 
     hist_row = {
         "trade_id":          trade.trade_id,
         "instrument":        trade.instrument,
-        "exchange":          trade.exchange,          # ← new column
+        "exchange":          trade.exchange,
         "strategy":          trade.strategy,
         "entry_date":        trade.entry_date.strftime("%Y-%m-%d"),
-        "exit_date":         date.today().strftime("%Y-%m-%d"),
+        "exit_date":         exit_dt.strftime("%Y-%m-%d"),
         "ce_symbol":         _attr(ce_leg, "symbol", ""),
         "ce_strike":         _attr(ce_leg, "strike"),
         "ce_entry_price":    round(_attr(ce_leg, "entry_price"),   2),
-        "ce_entry_premium":  round(ce_entry, 2),
+        "ce_entry_premium":  round(_attr(ce_leg, "entry_premium"), 2),
         "ce_exit_premium":   round(_attr(ce_leg, "exit_premium") or 0, 2),
         "pe_symbol":         _attr(pe_leg, "symbol", ""),
         "pe_strike":         _attr(pe_leg, "strike"),
         "pe_entry_price":    round(_attr(pe_leg, "entry_price"),   2),
-        "pe_entry_premium":  round(pe_entry, 2),
+        "pe_entry_premium":  round(_attr(pe_leg, "entry_premium"), 2),
         "pe_exit_premium":   round(_attr(pe_leg, "exit_premium") or 0, 2),
-        "total_lots":        _attr(ce_leg, "lots") + _attr(pe_leg, "lots"),
+        "total_lots":        sum(l.lots for l in trade.legs),
         "credit_collected":  round(total_credit, 2),
         "exit_cost":         round(total_exit,   2),
         "pnl":               round(pnl,          2),
         "pnl_pct":           pnl_pct,
         "exit_reason":       exit_reason,
         "days_held":         days_held,
+        "legs_json":         _serialize_legs(trade),
     }
 
     _append_csv(HISTORY_FILE, hist_row, HISTORY_COLS)
@@ -350,11 +402,10 @@ def load_open_positions():
 
         instrument = row.get("instrument", "")
 
-        # Exchange: prefer CSV column, fall back to config, then default to INDEX
+        # Exchange: prefer CSV column, fall back to known mappings, then default to INDEX
         exchange = (
             row.get("exchange")
-            or config.INSTRUMENTS.get(instrument)
-            or "INDEX"
+            or ("MCX" if instrument in ("CRUDEOIL", "GOLD", "SILVER") else "INDEX")
         )
 
         try:
@@ -362,59 +413,104 @@ def load_open_positions():
         except ValueError:
             entry_date = date.today()
 
+        expiry_index_raw = row.get("expiry_index", "")
+        expiry_index = int(expiry_index_raw) if expiry_index_raw not in (None, "") else None
+
         trade = Trade(
-            trade_id   = row["trade_id"],
-            instrument = instrument,
-            exchange   = exchange,
-            strategy   = row.get("strategy", ""),
-            status     = "OPEN",
-            entry_date = entry_date,
+            trade_id     = row["trade_id"],
+            instrument   = instrument,
+            exchange     = exchange,
+            strategy     = row.get("strategy", ""),
+            status       = "OPEN",
+            entry_date   = entry_date,
+            expiry_index = expiry_index,
         )
 
-        ce_entry_price = _f("ce_entry_price")
-        ce_entry_prem  = _f("ce_entry_premium")
-        pe_entry_price = _f("pe_entry_price")
-        pe_entry_prem  = _f("pe_entry_premium")
+        # Prefer full multi-leg JSON snapshot when available
+        restored_legs = False
+        legs_json = row.get("legs_json", "")
+        if legs_json:
+            try:
+                parsed_legs = json.loads(legs_json)
+                if isinstance(parsed_legs, list) and parsed_legs:
+                    for ld in parsed_legs:
+                        trade.legs.append(OptionLeg(
+                            symbol        = ld["symbol"],
+                            instrument    = ld.get("instrument", instrument),
+                            exchange      = ld.get("exchange", exchange),
+                            expiry        = ld.get("expiry", row.get("expiry", "")),
+                            strike        = int(ld.get("strike", 0)),
+                            option_type   = ld["option_type"],
+                            transaction   = ld.get("transaction", "SELL"),
+                            lots          = int(ld.get("lots", 0)),
+                            quantity      = int(ld.get("quantity", 0)),
+                            entry_price   = float(ld.get("entry_price", 0.0)),
+                            entry_premium = float(ld.get("entry_premium", 0.0)),
+                            exit_premium  = ld.get("exit_premium"),
+                            order_id      = ld.get("order_id", ""),
+                            status        = ld.get("status", "OPEN"),
+                            role          = ld.get("role", ""),
+                        ))
+                    restored_legs = True
+            except Exception as e:
+                logger.warning("Failed to parse legs_json for %s: %s — falling back to legacy columns",
+                               row.get("trade_id"), e)
 
-        ce_qty = int(round(ce_entry_prem / ce_entry_price)) if ce_entry_price else _i("ce_lots")
-        pe_qty = int(round(pe_entry_prem / pe_entry_price)) if pe_entry_price else _i("pe_lots")
+        if not restored_legs:
+            ce_entry_price = _f("ce_entry_price")
+            ce_entry_prem  = _f("ce_entry_premium")
+            pe_entry_price = _f("pe_entry_price")
+            pe_entry_prem  = _f("pe_entry_premium")
 
-        if row.get("ce_symbol"):
-            trade.legs.append(OptionLeg(
-                symbol        = row["ce_symbol"],
-                instrument    = instrument,
-                exchange      = exchange,
-                expiry        = row.get("expiry", ""),
-                strike        = _i("ce_strike"),
-                option_type   = "CE",
-                transaction   = row.get("ce_transaction", "SELL"),  # ← restored; legacy rows default to SELL
-                lots          = _i("ce_lots"),
-                quantity      = ce_qty,
-                entry_price   = ce_entry_price,
-                entry_premium = ce_entry_prem,
-                status        = "OPEN",
-            ))
+            ce_qty = int(round(ce_entry_prem / ce_entry_price)) if ce_entry_price else _i("ce_lots")
+            pe_qty = int(round(pe_entry_prem / pe_entry_price)) if pe_entry_price else _i("pe_lots")
 
-        if row.get("pe_symbol"):
-            trade.legs.append(OptionLeg(
-                symbol        = row["pe_symbol"],
-                instrument    = instrument,
-                exchange      = exchange,
-                expiry        = row.get("expiry", ""),
-                strike        = _i("pe_strike"),
-                option_type   = "PE",
-                transaction   = row.get("pe_transaction", "SELL"),  # ← restored; legacy rows default to SELL
-                lots          = _i("pe_lots"),
-                quantity      = pe_qty,
-                entry_price   = pe_entry_price,
-                entry_premium = pe_entry_prem,
-                status        = "OPEN",
-            ))
+            if row.get("ce_symbol"):
+                trade.legs.append(OptionLeg(
+                    symbol        = row["ce_symbol"],
+                    instrument    = instrument,
+                    exchange      = exchange,
+                    expiry        = row.get("expiry", ""),
+                    strike        = _i("ce_strike"),
+                    option_type   = "CE",
+                    transaction   = row.get("ce_transaction", "SELL"),
+                    lots          = _i("ce_lots"),
+                    quantity      = ce_qty,
+                    entry_price   = ce_entry_price,
+                    entry_premium = ce_entry_prem,
+                    status        = "OPEN",
+                ))
+
+            if row.get("pe_symbol"):
+                trade.legs.append(OptionLeg(
+                    symbol        = row["pe_symbol"],
+                    instrument    = instrument,
+                    exchange      = exchange,
+                    expiry        = row.get("expiry", ""),
+                    strike        = _i("pe_strike"),
+                    option_type   = "PE",
+                    transaction   = row.get("pe_transaction", "SELL"),
+                    lots          = _i("pe_lots"),
+                    quantity      = pe_qty,
+                    entry_price   = pe_entry_price,
+                    entry_premium = pe_entry_prem,
+                    status        = "OPEN",
+                ))
+
+        # Restore strategy metadata (adjustment state, phase flags, SL ids)
+        meta_json = row.get("meta_json", "")
+        if meta_json:
+            try:
+                meta = json.loads(meta_json)
+                if isinstance(meta, dict):
+                    for key, val in meta.items():
+                        setattr(trade, key, val)
+            except Exception as e:
+                logger.warning("Failed to parse meta_json for %s: %s", row.get("trade_id"), e)
 
         trades.append(trade)
-        logger.info("Resumed: %s | %s/%s | CE %s | PE %s",
-                    row["trade_id"], instrument, exchange,
-                    row.get("ce_symbol"), row.get("pe_symbol"))
+        logger.info("Resumed: %s | %s/%s | %d leg(s)",
+                    row["trade_id"], instrument, exchange, len(trade.legs))
 
     if trades:
         logger.info("Loaded %d open position(s) from CSV.", len(trades))

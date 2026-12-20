@@ -188,22 +188,41 @@ class DhanBroker:
 
     # ── Order placement ────────────────────────────────────────────
 
+    DERIVATIVE_EXCHANGES = {"NFO", "BFO", "MCX", "CUR"}
+
+    @classmethod
+    def _resolve_trade_type(cls, exchange, trade_type=None):
+        """Resolve and validate product type for the target exchange."""
+        exch = str(exchange).upper()
+        if trade_type is None:
+            import config
+            default_deriv = getattr(config, "ORDER_PRODUCT_TYPE", "MARGIN")
+            trade_type = default_deriv if exch in cls.DERIVATIVE_EXCHANGES else "CNC"
+        tt = str(trade_type).upper()
+        if exch in cls.DERIVATIVE_EXCHANGES and tt in {"CNC", "MTF"}:
+            raise ValueError(
+                "Invalid product type '{}' for derivative exchange '{}'. Use 'MIS' or 'MARGIN'.".format(tt, exch)
+            )
+        return tt
+
     def place_order(self, tradingsymbol, transaction_type, quantity,
                     order_type="MARKET", price=0, trigger_price=0,
-                    exchange="NFO", trade_type="CNC"):
+                    exchange="NFO", trade_type=None):
         """
         Live: sends order via tsl.order_placement(), returns real orderId.
         Paper: returns a random 9-digit fake orderId, no order sent.
         """
         import config
+        resolved_trade_type = self._resolve_trade_type(exchange, trade_type)
+
         if config.PAPER_TRADING:
             fake_id = generate_random()
-            logger.info("[PAPER] %s %s qty=%d -> fake orderId=%s",
-                        transaction_type, tradingsymbol, quantity, fake_id)
+            logger.info("[PAPER] %s %s qty=%d (%s/%s) -> fake orderId=%s",
+                        transaction_type, tradingsymbol, quantity, exchange, resolved_trade_type, fake_id)
             return fake_id
 
-        logger.info("ORDER -> %s | %s | qty=%d | %s | price=%.1f",
-                    transaction_type, tradingsymbol, quantity, order_type, price)
+        logger.info("ORDER -> %s | %s | qty=%d | %s | %s | price=%.1f",
+                    transaction_type, tradingsymbol, quantity, order_type, resolved_trade_type, price)
         time.sleep(PAUSE_BETWEEN_CALLS)
         order_id = self.tsl.order_placement(
             tradingsymbol=tradingsymbol,
@@ -213,24 +232,57 @@ class DhanBroker:
             trigger_price=trigger_price,
             order_type=order_type,
             transaction_type=transaction_type,
-            trade_type=trade_type,
+            trade_type=resolved_trade_type,
         )
         logger.info("Placed -> orderId: %s", order_id)
         return order_id
 
     def place_sell_order(self, tradingsymbol, quantity,
-                         order_type="MARKET", price=0, exchange="NFO"):
+                         order_type="MARKET", price=0, trigger_price=0, exchange="NFO", trade_type=None):
         """Convenience wrapper: sell (write) an option."""
         time.sleep(PAUSE_BETWEEN_CALLS)
         return self.place_order(tradingsymbol, "SELL", quantity,
-                                order_type=order_type, price=price, exchange=exchange)
+                                order_type=order_type, price=price, trigger_price=trigger_price,
+                                exchange=exchange, trade_type=trade_type)
 
     def place_buy_order(self, tradingsymbol, quantity,
-                        order_type="MARKET", price=0, exchange="NFO"):
+                        order_type="MARKET", price=0, trigger_price=0, exchange="NFO", trade_type=None):
         """Convenience wrapper: buy back (close) a short option."""
         time.sleep(PAUSE_BETWEEN_CALLS)
         return self.place_order(tradingsymbol, "BUY", quantity,
-                                order_type=order_type, price=price, exchange=exchange)
+                                order_type=order_type, price=price, trigger_price=trigger_price,
+                                exchange=exchange, trade_type=trade_type)
+
+    def cancel_order(self, order_id):
+        """Cancel a pending order by ID."""
+        import config
+        if config.PAPER_TRADING:
+            logger.info("[PAPER] Cancelled orderId=%s", order_id)
+            return "CANCELLED"
+        time.sleep(PAUSE_BETWEEN_CALLS)
+        try:
+            return self.tsl.cancel_order(OrderID=order_id)
+        except Exception as e:
+            logger.error("Got error in cancel_order for %s: %s", order_id, e)
+            return None
+
+    def get_order_status(self, order_id):
+        """Get the status of an order (e.g. TRADED, CANCELLED)."""
+        import config
+        if config.PAPER_TRADING:
+            return "PENDING"
+        time.sleep(PAUSE_BETWEEN_CALLS)
+        try:
+            status = self.tsl.get_order_status(orderid=order_id)
+            if isinstance(status, str):
+                return status.upper()
+            elif isinstance(status, dict) and status.get("status") == "failure":
+                logger.warning("get_order_status returned failure for %s", order_id)
+                return "FAILED"
+            return str(status).upper()
+        except Exception as e:
+            logger.error("Got error in get_order_status for %s: %s", order_id, e)
+            return "ERROR"
 
     def get_executed_price(self, order_id, paper_ltp=None):
         """

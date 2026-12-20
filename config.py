@@ -9,7 +9,7 @@
 # CONFIG_FILE = "C:/src/dhan/algo/config.json"
 # Docker / VPS examples (uncomment and adjust as needed):
 # CONFIG_FILE = "/app/config.json"
-CONFIG_FILE = "/home/ujjwal/src/secrets/dhan_config.json"
+CONFIG_FILE = ".env"
 
 # ── Instruments ───────────────────────────────────────────────────
 # Map each instrument name to its exchange string as required by
@@ -20,16 +20,7 @@ CONFIG_FILE = "/home/ujjwal/src/secrets/dhan_config.json"
 #   "NFO"    — NSE F&O (stock futures/options)
 #   "MCX"    — Multi Commodity Exchange (CRUDEOIL, GOLD, SILVER …)
 #
-# Add or remove instruments here — no other file needs to change.
-#
-INSTRUMENTS = {
-    #"BANKNIFTY" : "INDEX",
-    "NIFTY"     : "INDEX",
-    # "FINNIFTY":  "INDEX",
-    #"CRUDEOIL":  "MCX",
-    # "GOLD":      "MCX",
-    # "SILVER":    "MCX",
-}
+# (Instruments are now defined directly inside individual strategy classes)
 
 # ── Option Chain ──────────────────────────────────────────────────
 # expiry index passed to get_option_chain():
@@ -65,9 +56,13 @@ ACTIVE_STRATEGY = "intradayShortSell"
 # ── Excel Tracker ─────────────────────────────────────────────────
 EXCEL_FILE = "options_tracker.xlsx"
 
+# ── Straddle Reset / Product Defaults ─────────────────────────────
+STRADDLE_ACTION    = "hold"      # "hold" | "reset_next_expiry"
+ORDER_PRODUCT_TYPE = "MARGIN"    # Default product type for F&O orders ("MARGIN" | "MIS")
+
 # ── Timing (IST) ──────────────────────────────────────────────────
 MARKET_OPEN            = "09:00"
-MARKET_CLOSE           = "15:20"
+MARKET_CLOSE           = "15:32"   # Extended past 15:30 so Phase-3 (15:25) & square-off (15:30) run
 SCAN_INTERVAL_SECONDS  = 120
 
 # ── Paper Trading ─────────────────────────────────────────────────

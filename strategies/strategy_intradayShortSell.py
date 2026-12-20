@@ -69,9 +69,10 @@ ACTIVE_DAYS    = {0, 1, 4}   # Mon, Tue, Fri
 
 # Phase transition times as (hour, minute) tuples
 PHASE1_TIME    = (9,  16)
+PHASE1_END     = (9,  20)    # Safe entry window so 120s scan intervals never skip entry
 PHASE2_TIME    = (14, 15)
 PHASE3_TIME    = (15, 25)
-SQUAREOFF_TIME = (15, 28)    # Hard square-off — close everything remaining
+SQUAREOFF_TIME = (15, 30)    # Hard square-off — close everything remaining
 
 
 # ── State keys stored on trade object ─────────────────────────────────────
@@ -90,12 +91,39 @@ SQUAREOFF_TIME = (15, 28)    # Hard square-off — close everything remaining
 
 class IntradayShortSellStrategy(BaseStrategy):
 
-    NAME        = STRATEGY_NAME
-    DESCRIPTION = (
-        "Intraday 3-phase NIFTY short-sell: "
-        "OTM-6 strangle (09:16) → ATM straddle (14:15) → far-OTM short (15:28). "
-        "Active Mon / Tue / Fri only."
+    NAME         = STRATEGY_NAME
+    PRODUCT_TYPE = "MIS"
+    DESCRIPTION  = (
+        "Intraday 3-phase short-sell: "
+        "OTM-6 strangle (09:16) → ATM straddle (14:15) → far-OTM close (15:25). "
+        "Mon/Tue/Fri: NIFTY | Wed/Thu: SENSEX."
     )
+
+    _logged_inactive_today = False
+
+    # ─────────────────────────────────────────────────────────────────
+    # ACTIVE UNDERLYINGS
+    # Decide which underlyings should be scanned based on weekday.
+    # Mon, Tue, Fri: NIFTY
+    # Wed, Thu: SENSEX
+    # ─────────────────────────────────────────────────────────────────
+
+    def get_active_underlyings(self, broker):
+        weekday = date.today().weekday()
+        if weekday in (0, 1, 4):
+            self._logged_inactive_today = False
+            return [("NIFTY", "INDEX")]
+        elif weekday in (2, 3):
+            self._logged_inactive_today = False
+            return [("SENSEX", "INDEX")]
+
+        if not self._logged_inactive_today:
+            logger.warning(
+                "[%s] Nothing configured to run today (%s) for this strategy.",
+                self.NAME, date.today().strftime("%A")
+            )
+            self._logged_inactive_today = True
+        return []
 
     # ─────────────────────────────────────────────────────────────────
     # ENTRY CRITERIA
@@ -111,34 +139,44 @@ class IntradayShortSellStrategy(BaseStrategy):
         open_trades = context["open_trades"]
         broker      = context["broker"]
 
-        # ── Guard: only NIFTY, only active days ────────────────────
-        if instrument != INSTRUMENT:
+        # ── Guard: only NIFTY and SENSEX, only active days ─────────
+        if instrument not in ("NIFTY", "SENSEX"):
             return None
 
         today = date.today()
-        if today.weekday() not in ACTIVE_DAYS:
-            logger.info("[%s][%s] Not an active day (%s) — skip",
+        weekday = today.weekday()
+        if instrument == "NIFTY" and weekday not in (0, 1, 4):
+            logger.info("[%s][%s] NIFTY not active on %s — skip",
+                        instrument, STRATEGY_NAME, today.strftime("%A"))
+            return None
+        elif instrument == "SENSEX" and weekday not in (2, 3):
+            logger.info("[%s][%s] SENSEX not active on %s — skip",
                         instrument, STRATEGY_NAME, today.strftime("%A"))
             return None
 
-        # ── Guard: only fire at 09:16 ───────────────────────────────
+        # ── Guard: only fire in Phase-1 entry window (09:16–09:20) ──
         now = datetime.now()
-        if not self._is_at(PHASE1_TIME, now):
+        if not self._is_in_window(PHASE1_TIME, PHASE1_END, now):
             return None
 
-        # ── Guard: no duplicate position ────────────────────────────
+        # ── Guard: no duplicate position or re-entry on the same day ─
         already_in = any(
-            t.instrument == instrument and t.status == "OPEN"
+            t.instrument == instrument and t.strategy == self.NAME and t.status == "OPEN"
             for t in open_trades
         )
-        if already_in:
-            logger.info("[%s][%s] Already in position — skip entry",
+        entered_today = any(
+            t.instrument == instrument and t.strategy == self.NAME and t.entry_date == today
+            for t in list(open_trades) + list(context.get("closed_trades", []))
+        )
+        if already_in or entered_today:
+            logger.info("[%s][%s] Already entered today / open position — skip entry",
                         instrument, STRATEGY_NAME)
             return None
 
         # ── Resolve strikes ─────────────────────────────────────────
-        otm6_ce_strike = atm_strike + OTM6_STEPS * NIFTY_STEP
-        otm6_pe_strike = atm_strike - OTM6_STEPS * NIFTY_STEP
+        step = 50 if instrument == "NIFTY" else 100
+        otm6_ce_strike = atm_strike + OTM6_STEPS * step
+        otm6_pe_strike = atm_strike - OTM6_STEPS * step
 
         # Find option chain rows for OTM-6 strikes
         otm6_ce_row = oc[oc["Strike Price"] == otm6_ce_strike]
@@ -153,8 +191,8 @@ class IntradayShortSellStrategy(BaseStrategy):
         otm6_pe = otm6_pe_row.iloc[0]
 
         # Far-OTM hedge legs: scan outward from OTM-10 for LTP ≈ 5
-        far_ce_row = self._find_far_otm(oc, "CE", atm_strike)
-        far_pe_row = self._find_far_otm(oc, "PE", atm_strike)
+        far_ce_row = self._find_far_otm(oc, "CE", atm_strike, instrument)
+        far_pe_row = self._find_far_otm(oc, "PE", atm_strike, instrument)
 
         if far_ce_row is None or far_pe_row is None:
             logger.error("[%s][%s] Cannot find far-OTM hedge strikes with LTP ≈ %.1f",
@@ -239,11 +277,11 @@ class IntradayShortSellStrategy(BaseStrategy):
             if leg.symbol in ltps and leg.status == "OPEN":
                 leg.exit_premium = ltps[leg.symbol]
 
-        # Hard square-off at 15:30 — close anything still open
-        if now.hour == 15 and now.minute >= 30:
+        # Hard square-off at SQUAREOFF_TIME — close anything still open
+        if self._is_at_or_after(SQUAREOFF_TIME, now):
             remaining = [l for l in trade.legs if l.status == "OPEN"]
             if remaining:
-                return True, "intradayShortSell_squareoff_1530"
+                return True, "intradayShortSell_squareoff_{:02d}{:02d}".format(*SQUAREOFF_TIME)
 
         # If Phase-3 rollover already completed, all legs should be
         # closed — the trade itself is done
@@ -280,15 +318,34 @@ class IntradayShortSellStrategy(BaseStrategy):
         now    = datetime.now()
 
         # ── Initialise phase state on first call ────────────────────
+        state_updated = False
         if not hasattr(trade, "iss_phase"):
             trade.iss_phase       = 1
             trade.iss_phase2_done = False
             trade.iss_phase3_done = False
             trade.iss_squared_off = False
-            # Map legs by role for easy access
+            state_updated         = True
+
+        # Always rebuild in-memory leg references if missing (e.g. after restart)
+        if not hasattr(trade, "iss_short_ce") or not hasattr(trade, "iss_short_pe"):
             self._cache_legs(trade)
-            logger.info("[%s][%s] Phase-1 active — monitoring SL and phase timers",
-                        trade.trade_id, STRATEGY_NAME)
+
+        # Place Phase-1 SL orders natively only once (before Phase 2, if no SL id persisted)
+        if trade.iss_phase == 1 and not trade.iss_phase2_done:
+            for attr_leg, attr_sl in [("iss_short_ce", "iss_short_ce_sl_id"), ("iss_short_pe", "iss_short_pe_sl_id")]:
+                leg = getattr(trade, attr_leg, None)
+                if leg and leg.status == "OPEN" and not getattr(trade, attr_sl, ""):
+                    sl_price = min(leg.entry_price * SL_PCT, SL_MAX_INR / leg.quantity)
+                    sl_trigger = round(leg.entry_price + sl_price, 1)
+                    sl_id = self._place_sl_order(
+                        broker, leg.symbol, leg.quantity, sl_trigger, trade.trade_id
+                    )
+                    if sl_id:
+                        setattr(trade, attr_sl, sl_id)
+                        state_updated = True
+            if state_updated:
+                logger.info("[%s][%s] Phase-1 active — monitoring SL and phase timers",
+                            trade.trade_id, STRATEGY_NAME)
 
         # ── Already squared off — nothing to do ─────────────────────
         if trade.iss_squared_off:
@@ -298,14 +355,14 @@ class IntradayShortSellStrategy(BaseStrategy):
         if not trade.iss_phase2_done and self._is_at_or_after(PHASE2_TIME, now):
             logger.info("[%s][%s] Phase-2 transition triggered at %02d:%02d",
                         trade.trade_id, STRATEGY_NAME, now.hour, now.minute)
-            result = self._execute_phase2(trade, oc, broker, ltps, now)
+            result = self._execute_phase2(trade, oc, broker, ltps, now, context.get("atm_strike"))
             if result:
                 trade.iss_phase2_done = True
                 trade.iss_phase = 2
                 return True, None, None   # signal to bot: record update, no single-leg swap
-            return False, None, None
+            return state_updated, None, None
 
-        # ── Phase-3 transition at 15:28 ─────────────────────────────
+        # ── Phase-3 transition at 15:25 ─────────────────────────────
         if (trade.iss_phase2_done and not trade.iss_phase3_done
                 and self._is_at_or_after(PHASE3_TIME, now)):
             logger.info("[%s][%s] Phase-3 transition triggered at %02d:%02d",
@@ -315,20 +372,20 @@ class IntradayShortSellStrategy(BaseStrategy):
                 trade.iss_phase3_done = True
                 trade.iss_phase = 3
                 return True, None, None
-            return False, None, None
+            return state_updated, None, None
 
         # ── Check SL hit on active short legs ────────────────────────
         self._sync_sl_status(trade, broker)
 
-        return False, None, None
+        return state_updated, None, None
 
     # ─────────────────────────────────────────────────────────────────
     # PHASE-2: 14:15
     # Close OTM-6 shorts (if not already SL'd), open ATM straddle shorts
     # ─────────────────────────────────────────────────────────────────
 
-    def _execute_phase2(self, trade, oc, broker, ltps, now):
-        atm_strike = self._get_atm(oc)
+    def _execute_phase2(self, trade, oc, broker, ltps, now, context_atm=None):
+        atm_strike = int(context_atm) if context_atm else self._get_atm(oc)
         if atm_strike is None:
             logger.error("[%s][%s] Phase-2: cannot determine ATM from option chain",
                          trade.trade_id, STRATEGY_NAME)
@@ -364,6 +421,7 @@ class IntradayShortSellStrategy(BaseStrategy):
             strike     = atm_strike,
             lots       = config.MAX_LOTS_PER_TRADE,
             expiry     = trade.legs[0].expiry if trade.legs else "",
+            role       = "short_ce",
         )
         if ce_leg is None:
             return False
@@ -376,6 +434,7 @@ class IntradayShortSellStrategy(BaseStrategy):
             strike     = atm_strike,
             lots       = config.MAX_LOTS_PER_TRADE,
             expiry     = trade.legs[0].expiry if trade.legs else "",
+            role       = "short_pe",
         )
         if pe_leg is None:
             return False
@@ -385,7 +444,6 @@ class IntradayShortSellStrategy(BaseStrategy):
         trade.iss_short_pe       = pe_leg
         trade.iss_short_pe_sl_id = pe_sl_id
 
-        from strategies import OptionLeg
         trade.legs.append(ce_leg)
         trade.legs.append(pe_leg)
 
@@ -416,9 +474,14 @@ class IntradayShortSellStrategy(BaseStrategy):
         hedge_ce = getattr(trade, "iss_hedge_ce", None)
         hedge_pe = getattr(trade, "iss_hedge_pe", None)
 
+        order_exchange = "BFO" if trade.instrument == "SENSEX" else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
+
         if hedge_ce is not None and hedge_ce.status == "OPEN":
-            far_ce_ltp = ltps.get(hedge_ce.symbol, hedge_ce.entry_premium)
-            sell_id = broker.place_sell_order(hedge_ce.symbol, hedge_ce.quantity)
+            far_ce_ltp = ltps.get(hedge_ce.symbol, hedge_ce.entry_price)
+            sell_id = broker.place_sell_order(
+                hedge_ce.symbol, hedge_ce.quantity,
+                exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
+            )
             if sell_id:
                 fill = broker.get_executed_price(sell_id, paper_ltp=far_ce_ltp)
                 hedge_ce.exit_premium = fill
@@ -428,8 +491,11 @@ class IntradayShortSellStrategy(BaseStrategy):
             time.sleep(1)
 
         if hedge_pe is not None and hedge_pe.status == "OPEN":
-            far_pe_ltp = ltps.get(hedge_pe.symbol, hedge_pe.entry_premium)
-            sell_id = broker.place_sell_order(hedge_pe.symbol, hedge_pe.quantity)
+            far_pe_ltp = ltps.get(hedge_pe.symbol, hedge_pe.entry_price)
+            sell_id = broker.place_sell_order(
+                hedge_pe.symbol, hedge_pe.quantity,
+                exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
+            )
             if sell_id:
                 fill = broker.get_executed_price(sell_id, paper_ltp=far_pe_ltp)
                 hedge_pe.exit_premium = fill
@@ -448,7 +514,7 @@ class IntradayShortSellStrategy(BaseStrategy):
     # ─────────────────────────────────────────────────────────────────
 
     def _place_short_with_sl(self, trade, broker, symbol, ltp,
-                              option_type, strike, lots, expiry):
+                              option_type, strike, lots, expiry, role=""):
         """
         Place a SELL market order, then immediately place a SL-M order.
         SL price = min(50% of entry premium per unit, 2000 / quantity).
@@ -457,10 +523,13 @@ class IntradayShortSellStrategy(BaseStrategy):
         """
         from strategies import OptionLeg
 
-        lot_size = getattr(trade, "_lot_size", config.MAX_LOTS_PER_TRADE)
+        lot_size = broker.get_lot_size(symbol)
         qty      = lots * lot_size
 
-        order_id = broker.place_sell_order(symbol, qty)
+        order_exchange = "BFO" if trade.instrument == "SENSEX" else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
+        order_id = broker.place_sell_order(
+            symbol, qty, exchange=order_exchange, trade_type=self.PRODUCT_TYPE
+        )
         if not order_id:
             logger.error("[%s][%s] SELL order failed for %s",
                          trade.trade_id, STRATEGY_NAME, symbol)
@@ -473,15 +542,15 @@ class IntradayShortSellStrategy(BaseStrategy):
         sl_price = min(fill * SL_PCT, SL_MAX_INR / qty)
         sl_trigger = round(fill + sl_price, 1)  # SL-M trigger above entry (short)
 
-        # Place SL-M order via OpenAlgo
+        # Place SL-M order
         sl_order_id = self._place_sl_order(
             broker, symbol, qty, sl_trigger, trade.trade_id
         )
 
         leg = OptionLeg(
             symbol        = symbol,
-            instrument    = INSTRUMENT,
-            exchange      = EXCHANGE,
+            instrument    = trade.instrument,
+            exchange      = trade.exchange,
             expiry        = expiry,
             strike        = strike,
             option_type   = option_type,
@@ -491,6 +560,7 @@ class IntradayShortSellStrategy(BaseStrategy):
             entry_price   = fill,
             entry_premium = fill * qty,
             order_id      = order_id,
+            role          = role,
         )
 
         logger.info(
@@ -502,27 +572,25 @@ class IntradayShortSellStrategy(BaseStrategy):
 
     def _place_sl_order(self, broker, symbol, qty, sl_trigger, trade_id):
         """
-        Place a SL-M BUY order via OpenAlgo to protect the short leg.
+        Place a SL-M BUY order natively via Dhan Broker to protect the short leg.
         Returns the SL order id, or empty string on failure.
         """
         try:
-            resp = broker.client.placeorder(
-                strategy   = STRATEGY_NAME,
-                symbol     = symbol,
-                action     = "BUY",
-                exchange   = EXCHANGE,
-                price_type = "SL-M",
-                product    = "MIS",     # MIS = intraday on OpenAlgo / NSE
-                quantity   = qty,
-                trigger_price = sl_trigger,
+            order_exchange = "BFO" if "SENSEX" in symbol.upper() else "NFO"
+            sl_id = broker.place_buy_order(
+                tradingsymbol=symbol,
+                quantity=qty,
+                order_type="STOPMARKET",
+                trigger_price=sl_trigger,
+                exchange=order_exchange,
+                trade_type="MIS"
             )
-            if resp and resp.get("status") == "success":
-                sl_id = resp.get("orderid", "")
+            if sl_id:
                 logger.info("[%s][%s] SL-M order placed: %s trigger=%.1f",
                             trade_id, STRATEGY_NAME, sl_id, sl_trigger)
                 return sl_id
-            logger.warning("[%s][%s] SL-M order failed: %s",
-                           trade_id, STRATEGY_NAME, resp)
+            logger.warning("[%s][%s] SL-M order failed",
+                           trade_id, STRATEGY_NAME)
         except Exception as e:
             logger.warning("[%s][%s] SL-M order exception: %s",
                            trade_id, STRATEGY_NAME, e)
@@ -530,38 +598,40 @@ class IntradayShortSellStrategy(BaseStrategy):
 
     def _sync_sl_status(self, trade, broker):
         """
-        Check whether a SL order has been triggered (filled) via OpenAlgo
-        orderstatus. If so, mark the corresponding leg as CLOSED.
+        Check whether a SL order has been triggered (filled) via Dhan Broker
+        order status. If so, mark the corresponding leg as CLOSED.
         """
         for attr in ("iss_short_ce_sl_id", "iss_short_pe_sl_id"):
             sl_id = getattr(trade, attr, "")
             if not sl_id:
                 continue
             try:
-                resp = broker.client.orderstatus(
-                    order_id=sl_id, strategy=STRATEGY_NAME
-                )
-                if resp and resp.get("status") == "success":
-                    order_status = resp.get("data", {}).get("status", "").upper()
-                    if order_status in ("COMPLETE", "FILLED", "TRADED"):
-                        # Find the corresponding leg and mark it closed
-                        side = "CE" if attr == "iss_short_ce_sl_id" else "PE"
-                        for leg in trade.legs:
-                            if (leg.option_type == side
-                                    and leg.transaction == "SELL"
-                                    and leg.status == "OPEN"):
-                                fill = float(
-                                    resp.get("data", {}).get("average_price", leg.entry_price)
-                                )
-                                leg.exit_premium = fill
-                                leg.status       = "CLOSED"
-                                logger.info(
-                                    "[%s][%s] SL triggered: %s %s closed @ Rs.%.1f",
-                                    trade.trade_id, STRATEGY_NAME,
-                                    side, leg.symbol, fill,
-                                )
-                                setattr(trade, attr, "")   # clear SL id
-                                break
+                order_status = broker.get_order_status(sl_id)
+                if order_status == "TRADED":
+                    # Find the corresponding leg and mark it closed
+                    side = "CE" if attr == "iss_short_ce_sl_id" else "PE"
+                    for leg in trade.legs:
+                        if (leg.option_type == side
+                                and leg.transaction == "SELL"
+                                and leg.status == "OPEN"):
+                            # Calculate trigger price as fallback paper fill
+                            sl_price = min(leg.entry_price * SL_PCT, SL_MAX_INR / leg.quantity)
+                            sl_trigger = round(leg.entry_price + sl_price, 1)
+
+                            fill = broker.get_executed_price(sl_id, paper_ltp=sl_trigger)
+                            leg.exit_premium = fill
+                            leg.status       = "CLOSED"
+                            logger.info(
+                                "[%s][%s] SL triggered: %s %s closed @ Rs.%.1f",
+                                trade.trade_id, STRATEGY_NAME,
+                                side, leg.symbol, fill,
+                            )
+                            setattr(trade, attr, "")   # clear SL id
+                            break
+                elif order_status in ("CANCELLED", "REJECTED"):
+                    logger.warning("[%s][%s] SL order %s was %s",
+                                   trade.trade_id, STRATEGY_NAME, sl_id, order_status)
+                    setattr(trade, attr, "")   # clear SL id
             except Exception as e:
                 logger.warning("[%s][%s] SL status check failed for %s: %s",
                                trade.trade_id, STRATEGY_NAME, sl_id, e)
@@ -583,9 +653,7 @@ class IntradayShortSellStrategy(BaseStrategy):
         # Cancel pending SL order before buying back
         if sl_id:
             try:
-                broker.client.cancelorder(
-                    order_id=sl_id, strategy=STRATEGY_NAME
-                )
+                broker.cancel_order(order_id=sl_id)
                 logger.info("[%s][%s] Cancelled SL order %s for %s",
                             trade.trade_id, STRATEGY_NAME, sl_id, leg.symbol)
             except Exception as e:
@@ -594,7 +662,11 @@ class IntradayShortSellStrategy(BaseStrategy):
             setattr(trade, sl_attr, "")
 
         # Place BUY market order to close the short
-        order_id = broker.place_buy_order(leg.symbol, leg.quantity)
+        order_exchange = "BFO" if trade.instrument == "SENSEX" else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
+        order_id = broker.place_buy_order(
+            leg.symbol, leg.quantity,
+            exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
+        )
         if order_id:
             fill           = broker.get_executed_price(
                 order_id,
@@ -635,7 +707,7 @@ class IntradayShortSellStrategy(BaseStrategy):
         if not hasattr(trade, "iss_short_pe_sl_id"):
             trade.iss_short_pe_sl_id = ""
 
-    def _find_far_otm(self, oc, option_type, atm_strike):
+    def _find_far_otm(self, oc, option_type, atm_strike, instrument):
         """
         Scan outward from OTM-10 to find the first strike whose LTP
         falls within FAR_OTM_RANGE (3–8). Returns the option chain row
@@ -643,12 +715,13 @@ class IntradayShortSellStrategy(BaseStrategy):
         """
         ltp_col = "{} LTP".format(option_type)
         sid_col = "{} SECURITY_ID".format(option_type)
+        step = 50 if instrument == "NIFTY" else 100
 
         for steps in range(10, 25):
             if option_type == "CE":
-                strike = atm_strike + steps * NIFTY_STEP
+                strike = atm_strike + steps * step
             else:
-                strike = atm_strike - steps * NIFTY_STEP
+                strike = atm_strike - steps * step
 
             row = oc[oc["Strike Price"] == strike]
             if row.empty:
@@ -674,6 +747,11 @@ class IntradayShortSellStrategy(BaseStrategy):
         """True only during the exact minute of the target time."""
         h, m = hm_tuple
         return now.hour == h and now.minute == m
+
+    @staticmethod
+    def _is_in_window(start_hm, end_hm, now):
+        """True when current time is within [start_hm, end_hm] inclusive."""
+        return start_hm <= (now.hour, now.minute) <= end_hm
 
     @staticmethod
     def _is_at_or_after(hm_tuple, now):
