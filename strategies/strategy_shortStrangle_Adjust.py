@@ -50,7 +50,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         oc          = context["option_chain"]
         open_trades = context["open_trades"]
 
-        no_entry_day = getattr(config, "STRADDLE_NO_ENTRY_WEEKDAY", 4)
+        no_entry_day = self.cfg.get("STRADDLE_NO_ENTRY_WEEKDAY", 4)
         if datetime.now().weekday() == no_entry_day:
             logger.info("[%s][%s] Skipping new entry on blocked weekday (%s)",
                         instrument, STRATEGY_NAME, datetime.now().strftime("%A"))
@@ -65,13 +65,18 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
                         instrument, STRATEGY_NAME)
             return None
 
+        target_delta = self.cfg.get("TARGET_DELTA", config.TARGET_DELTA)
+        max_delta    = self.cfg.get("MAX_DELTA", config.MAX_DELTA)
+        min_premium  = self.cfg.get("MIN_PREMIUM", config.MIN_PREMIUM)
+        lots         = self.cfg.get("MAX_LOTS_PER_TRADE", config.MAX_LOTS_PER_TRADE)
+
         ce_candidates = oc[
-            (oc["CE Delta"] >= config.TARGET_DELTA - 0.05) &
-            (oc["CE Delta"] <= min(config.TARGET_DELTA + 0.05, config.MAX_DELTA))
+            (oc["CE Delta"] >= target_delta - 0.05) &
+            (oc["CE Delta"] <= min(target_delta + 0.05, max_delta))
         ]
         pe_candidates = oc[
-            (oc["PE Delta"].abs() >= config.TARGET_DELTA - 0.05) &
-            (oc["PE Delta"].abs() <= min(config.TARGET_DELTA + 0.05, config.MAX_DELTA))
+            (oc["PE Delta"].abs() >= target_delta - 0.05) &
+            (oc["PE Delta"].abs() <= min(target_delta + 0.05, max_delta))
         ]
 
         if ce_candidates.empty or pe_candidates.empty:
@@ -85,7 +90,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         ce_ltp = float(ce_row["CE LTP"])
         pe_ltp = float(pe_row["PE LTP"])
 
-        if (ce_ltp + pe_ltp) < config.MIN_PREMIUM:
+        if (ce_ltp + pe_ltp) < min_premium:
             logger.info("[%s][%s] Combined premium Rs.%.1f below MIN — skip",
                         instrument, STRATEGY_NAME, ce_ltp + pe_ltp)
             return None
@@ -103,14 +108,14 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
                     "option_type": "CE",
                     "transaction": "SELL",
                     "ltp":         ce_ltp,
-                    "lots":        config.MAX_LOTS_PER_TRADE,
+                    "lots":        lots,
                 },
                 {
                     "security_id": int(pe_row["PE SECURITY_ID"]),
                     "option_type": "PE",
                     "transaction": "SELL",
                     "ltp":         pe_ltp,
-                    "lots":        config.MAX_LOTS_PER_TRADE,
+                    "lots":        lots,
                 },
             ],
         )
@@ -127,13 +132,13 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
 
         collected     = trade.total_premium_collected
         pnl           = trade.pnl
-        profit_target = collected * config.PROFIT_TARGET_PCT
+        profit_target = collected * self.cfg.get("PROFIT_TARGET_PCT", config.PROFIT_TARGET_PCT)
 
         if collected > 0 and pnl >= profit_target:
             return True, "{}_target_hit ({:.0f} >= {:.0f})".format(
                 STRATEGY_NAME, pnl, profit_target)
 
-        stop_loss_limit = -(collected * config.STOP_LOSS_MULTIPLIER)
+        stop_loss_limit = -(collected * self.cfg.get("STOP_LOSS_MULTIPLIER", config.STOP_LOSS_MULTIPLIER))
         if collected > 0 and pnl <= stop_loss_limit:
             return True, "{}_sl_hit ({:.0f} <= {:.0f})".format(
                 STRATEGY_NAME, pnl, stop_loss_limit)
@@ -162,6 +167,10 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         oc     = context["option_chain"]
         broker = context["broker"]
 
+        adj_threshold = self.cfg.get("ADJUST_THRESHOLD", ADJUST_THRESHOLD)
+        straddle_action = self.cfg.get("STRADDLE_ACTION", "hold")
+        product_type = self.cfg.get("PRODUCT_TYPE", self.PRODUCT_TYPE)
+
         # ── Initialise state on first call ─────────────────────────────
         if not hasattr(trade, "adj_entry_premium"):
             ce_leg = self._ce_leg(trade)
@@ -169,7 +178,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             if ce_leg is None or pe_leg is None:
                 return False, None, None, None
 
-            trade.adj_entry_premium  = ADJUST_THRESHOLD * trade.total_premium_collected
+            trade.adj_entry_premium  = adj_threshold * trade.total_premium_collected
             trade.adj_count          = 0
             trade.adj_straddle       = False
             trade.adj_ce_strike_low  = pe_leg.strike
@@ -185,11 +194,10 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
 
         # ── Already at straddle — act on STRADDLE_ACTION ───────────────
         if trade.adj_straddle:
-            action = getattr(config, "STRADDLE_ACTION", "hold")
-            if action == "reset_next_expiry":
+            if straddle_action == "reset_next_expiry":
                 return self._straddle_reset(context)
             logger.info("[%s][%s] Already at straddle — holding (action=%s)",
-                        trade.trade_id, STRATEGY_NAME, action)
+                        trade.trade_id, STRATEGY_NAME, straddle_action)
             return False, None, None, None
 
         ce_leg = self._ce_leg(trade)
@@ -260,8 +268,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
 
         if will_be_straddle:
             trade.adj_straddle = True
-            action = getattr(config, "STRADDLE_ACTION", "hold")
-            if action == "reset_next_expiry":
+            if straddle_action == "reset_next_expiry":
                 logger.info(
                     "[%s][%s] Straddle boundary reached — dispatching reset_next_expiry",
                     trade.trade_id, STRATEGY_NAME,
@@ -269,7 +276,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
                 return self._straddle_reset(context)
             # "hold" — clamp to the straddle strike
             logger.info("[%s][%s] Straddle boundary reached — clamping (action=%s)",
-                        trade.trade_id, STRATEGY_NAME, action)
+                        trade.trade_id, STRATEGY_NAME, straddle_action)
             straddle_strike = pe_leg.strike if roll_side == "CE" else ce_leg.strike
             straddle_row    = oc[oc["Strike Price"] == straddle_strike]
             if straddle_row.empty:
@@ -295,7 +302,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
 
         close_order_id = broker.place_buy_order(
             profit_leg.symbol, profit_leg.quantity,
-            exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
+            exchange=order_exchange, trade_type=product_type,
         )
         if not close_order_id:
             logger.error("[%s][%s] Failed to close %s leg — aborting adjustment",
@@ -315,7 +322,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
 
         new_order_id = broker.place_sell_order(
             new_symbol, profit_leg.quantity,
-            exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
+            exchange=order_exchange, trade_type=product_type,
         )
         if not new_order_id:
             logger.error("[%s][%s] Failed to open new %s leg — adjustment incomplete",
@@ -350,7 +357,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         new_total_premium       = sum(
             l.entry_premium for l in trade.legs if l.status == "OPEN"
         )
-        trade.adj_entry_premium = ADJUST_THRESHOLD * new_total_premium
+        trade.adj_entry_premium = adj_threshold * new_total_premium
 
         logger.info(
             "[%s][%s] Adjustment #%d complete: new %s %s strike=%d "
@@ -380,7 +387,8 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             "BFO" if trade.instrument == "SENSEX"
             else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
         )
-        no_entry_day   = getattr(config, "STRADDLE_NO_ENTRY_WEEKDAY", 4)
+        product_type   = self.cfg.get("PRODUCT_TYPE", self.PRODUCT_TYPE)
+        no_entry_day   = self.cfg.get("STRADDLE_NO_ENTRY_WEEKDAY", 4)
         is_blocked_day = (datetime.now().weekday() == no_entry_day)
 
         logger.info(
@@ -396,7 +404,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
                 continue
             order_id = broker.place_buy_order(
                 leg.symbol, leg.quantity,
-                exchange=order_exchange, trade_type=self.PRODUCT_TYPE,
+                exchange=order_exchange, trade_type=product_type,
             )
             if order_id:
                 leg.exit_premium = broker.get_executed_price(
@@ -421,12 +429,17 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             trade.adj_straddle = False
             return False, None, None, None
 
+        base_expiry_idx = (
+            trade.expiry_index
+            if getattr(trade, "expiry_index", None) is not None
+            else self.cfg.get("EXPIRY_INDEX", config.EXPIRY_INDEX)
+        )
         reset_signal = {
             "instrument":   trade.instrument,
             "exchange":     trade.exchange,
-            "expiry_index": config.EXPIRY_INDEX + 1,
+            "expiry_index": base_expiry_idx + 1,
             "lots":         max(l.lots for l in trade.legs) if trade.legs
-                            else config.MAX_LOTS_PER_TRADE,
+                            else self.cfg.get("MAX_LOTS_PER_TRADE", config.MAX_LOTS_PER_TRADE),
             "re_entry":     not is_blocked_day,
         }
 

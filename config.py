@@ -44,14 +44,52 @@ MAX_LOTS_PER_TRADE    = 2      # Max lots per single order
 MAX_OPEN_POSITIONS    = 6      # Total open positions at one time
 MAX_DAILY_LOSS_INR    = 10000  # Hard stop for the day (Rs.)
 
-# ── Active Strategy ───────────────────────────────────────────────
-# Name must match BaseStrategy.NAME in the corresponding strategy file.
-# To add a new strategy: create strategy_<name>.py, register it in
-# strategies.py _build_registry(), then set the name here.
-#    shortStrangle
-#    shortStrangle_Adjust
-#    intradayShortSell
+# ── Active Strategies ─────────────────────────────────────────────
+# Each strategy has its own config file in configs/<name>.py with an
+# ENABLED = True/False toggle and strategy-specific overrides.
+# Multiple enabled strategies run safely inside ONE bot process
+# (shared Dhan session, zero CSV race conditions, unified rate limiting).
+ACTIVE_STRATEGIES = [
+    "intradayShortSell",
+    "shortStrangle_Adjust",
+    "shortStrangle",
+]
+
+# Legacy single-strategy reference (kept for backwards compatibility)
 ACTIVE_STRATEGY = "intradayShortSell"
+
+
+def load_strategy_config(strategy_name: str) -> dict:
+    """
+    Return merged configuration dict for *strategy_name*:
+    global uppercase settings from config.py, overridden by any
+    uppercase settings defined in configs/<strategy_name>.py.
+    """
+    import importlib
+
+    merged = {
+        k: v for k, v in globals().items()
+        if k.isupper() and not k.startswith("_")
+    }
+    try:
+        mod = importlib.import_module(f"configs.{strategy_name}")
+        for k, v in vars(mod).items():
+            if k.isupper() and not k.startswith("_"):
+                merged[k] = v
+    except ModuleNotFoundError:
+        pass
+    return merged
+
+
+def get_active_strategy_names() -> list:
+    """Return enabled strategy names from ACTIVE_STRATEGIES."""
+    names = list(ACTIVE_STRATEGIES) if ACTIVE_STRATEGIES else [ACTIVE_STRATEGY]
+    enabled = []
+    for name in names:
+        cfg = load_strategy_config(name)
+        if cfg.get("ENABLED", True):
+            enabled.append(name)
+    return enabled
 
 # ── Excel Tracker ─────────────────────────────────────────────────
 EXCEL_FILE = "options_tracker.xlsx"

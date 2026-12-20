@@ -341,11 +341,12 @@ def record_adjustment(trade, closed_leg, new_leg, adj_count, is_straddle=False):
 # ── Daily summary ──────────────────────────────────────────────────────
 
 def update_daily_summary(trades_opened, trades_closed,
-                          gross_credit, exit_cost, winning, losing):
+                          gross_credit, exit_cost, winning, losing,
+                          strategy=None):
     _ensure_data_dir()
 
     today_str = date.today().strftime("%Y-%m-%d")
-    strategy  = config.ACTIVE_STRATEGY
+    strategy  = strategy or config.ACTIVE_STRATEGY
     pnl       = round(gross_credit - exit_cost, 2)
     win_rate  = round(winning / (winning + losing), 4) if (winning + losing) else 0
 
@@ -368,7 +369,8 @@ def update_daily_summary(trades_opened, trades_closed,
     rows.append(new_row)
     rows.sort(key=lambda r: r.get("date", ""))
     _write_csv(DAILY_FILE, rows, DAILY_COLS)
-    logger.info("CSV: daily summary updated for %s | Net P&L Rs.%.0f", today_str, pnl)
+    logger.info("CSV: daily summary updated for %s [%s] | Net P&L Rs.%.0f",
+                today_str, strategy, pnl)
 
 
 # ── Resume open positions ──────────────────────────────────────────────

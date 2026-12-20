@@ -42,13 +42,18 @@ class ShortStrangleStrategy(BaseStrategy):
             logger.info("[%s][shortStrangle] Already in position — skip entry", instrument)
             return None
 
+        target_delta = self.cfg.get("TARGET_DELTA", config.TARGET_DELTA)
+        max_delta    = self.cfg.get("MAX_DELTA", config.MAX_DELTA)
+        min_premium  = self.cfg.get("MIN_PREMIUM", config.MIN_PREMIUM)
+        lots         = self.cfg.get("MAX_LOTS_PER_TRADE", config.MAX_LOTS_PER_TRADE)
+
         ce_candidates = oc[
-            (oc["CE Delta"] >= config.TARGET_DELTA - 0.05) &
-            (oc["CE Delta"] <= min(config.TARGET_DELTA + 0.05, config.MAX_DELTA))
+            (oc["CE Delta"] >= target_delta - 0.05) &
+            (oc["CE Delta"] <= min(target_delta + 0.05, max_delta))
         ]
         pe_candidates = oc[
-            (oc["PE Delta"].abs() >= config.TARGET_DELTA - 0.05) &
-            (oc["PE Delta"].abs() <= min(config.TARGET_DELTA + 0.05, config.MAX_DELTA))
+            (oc["PE Delta"].abs() >= target_delta - 0.05) &
+            (oc["PE Delta"].abs() <= min(target_delta + 0.05, max_delta))
         ]
 
         if ce_candidates.empty or pe_candidates.empty:
@@ -61,7 +66,7 @@ class ShortStrangleStrategy(BaseStrategy):
         ce_ltp = float(ce_row["CE LTP"])
         pe_ltp = float(pe_row["PE LTP"])
 
-        if (ce_ltp + pe_ltp) < config.MIN_PREMIUM:
+        if (ce_ltp + pe_ltp) < min_premium:
             logger.info("[%s][shortStrangle] Combined premium Rs.%.1f below MIN — skip",
                         instrument, ce_ltp + pe_ltp)
             return None
@@ -79,14 +84,14 @@ class ShortStrangleStrategy(BaseStrategy):
                     "option_type": "CE",
                     "transaction": "SELL",
                     "ltp":         ce_ltp,
-                    "lots":        config.MAX_LOTS_PER_TRADE,
+                    "lots":        lots,
                 },
                 {
                     "security_id": int(pe_row["PE SECURITY_ID"]),
                     "option_type": "PE",
                     "transaction": "SELL",
                     "ltp":         pe_ltp,
-                    "lots":        config.MAX_LOTS_PER_TRADE,
+                    "lots":        lots,
                 },
             ],
         )
@@ -103,13 +108,13 @@ class ShortStrangleStrategy(BaseStrategy):
 
         collected     = trade.total_premium_collected
         pnl           = trade.pnl
-        profit_target = collected * config.PROFIT_TARGET_PCT
+        profit_target = collected * self.cfg.get("PROFIT_TARGET_PCT", config.PROFIT_TARGET_PCT)
 
         if pnl >= profit_target:
             return True, "shortStrangle_target_hit ({:.0f} >= {:.0f})".format(
                 pnl, profit_target)
 
-        stop_loss_val = collected * config.STOP_LOSS_MULTIPLIER
+        stop_loss_val = collected * self.cfg.get("STOP_LOSS_MULTIPLIER", config.STOP_LOSS_MULTIPLIER)
         if trade.current_premium >= stop_loss_val:
             return True, "shortStrangle_sl_hit (cost {:.0f} >= SL {:.0f})".format(
                 trade.current_premium, stop_loss_val)
