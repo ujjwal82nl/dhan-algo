@@ -11,6 +11,7 @@
 #   CRON_TZ=Asia/Kolkata
 #   10 9  * * 1-5 /home/ujjwal/src/dhanTradehull/manage_bot.sh start
 #   35 15 * * 1-5 /home/ujjwal/src/dhanTradehull/manage_bot.sh stop
+#   (Stop generates the daily HTML report automatically.)
 
 set -euo pipefail
 
@@ -20,6 +21,8 @@ cd "$SCRIPT_DIR"
 
 PYTHON_BIN="${PYTHON_BIN:-$SCRIPT_DIR/.venv/bin/python}"
 BOT_SCRIPT="$SCRIPT_DIR/options_bot.py"
+REPORT_SCRIPT="$SCRIPT_DIR/generate_report.py"
+REPORT_ARGS="${REPORT_ARGS:-}"
 LOG_DIR="$SCRIPT_DIR/logs"
 PID_FILE="$LOG_DIR/options_bot.pid"
 CONSOLE_LOG="$LOG_DIR/options_bot_console.log"
@@ -181,12 +184,32 @@ status_bot() {
     exit 1
 }
 
+generate_report() {
+    if [[ ! -f "$REPORT_SCRIPT" ]]; then
+        log "WARN: Report script not found: $REPORT_SCRIPT"
+        return 0
+    fi
+    if [[ ! -x "$PYTHON_BIN" ]]; then
+        log "WARN: Python binary not executable for report: $PYTHON_BIN"
+        return 0
+    fi
+
+    log "Generating HTML trading report..."
+    # shellcheck disable=SC2086
+    if "$PYTHON_BIN" "$REPORT_SCRIPT" $REPORT_ARGS >> "$MANAGE_LOG" 2>&1; then
+        log "SUCCESS: Report generated at $SCRIPT_DIR/reports/report_$(date '+%Y-%m-%d').html"
+    else
+        log "WARN: Report generation failed (see $MANAGE_LOG)."
+    fi
+}
+
 case "${1:-}" in
     start)
         start_bot
         ;;
     stop)
         stop_bot
+        generate_report
         ;;
     restart)
         stop_bot
@@ -196,8 +219,11 @@ case "${1:-}" in
     status)
         status_bot
         ;;
+    report)
+        generate_report
+        ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status}" >&2
+        echo "Usage: $0 {start|stop|restart|status|report}" >&2
         exit 2
         ;;
 esac
