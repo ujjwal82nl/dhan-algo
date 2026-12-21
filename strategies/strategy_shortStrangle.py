@@ -80,14 +80,14 @@ class ShortStrangleStrategy(BaseStrategy):
             strategy_name=self.NAME,
             legs=[
                 {
-                    "security_id": int(ce_row["CE SECURITY_ID"]),
+                    "strike":      int(ce_row["Strike Price"]),
                     "option_type": "CE",
                     "transaction": "SELL",
                     "ltp":         ce_ltp,
                     "lots":        lots,
                 },
                 {
-                    "security_id": int(pe_row["PE SECURITY_ID"]),
+                    "strike":      int(pe_row["Strike Price"]),
                     "option_type": "PE",
                     "transaction": "SELL",
                     "ltp":         pe_ltp,

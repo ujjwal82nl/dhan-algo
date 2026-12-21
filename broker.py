@@ -82,6 +82,64 @@ class DhanBroker:
             self._instrument_df = self.tsl.get_instrument_file()
         return self._instrument_df
 
+    @staticmethod
+    def _normalize_expiry(expiry):
+        """Convert expiry string (YYYY-MM-DD, DDMMMYYYY, etc.) to YYYY-MM-DD."""
+        raw = str(expiry).strip()
+        try:
+            return pd.to_datetime(raw).strftime("%Y-%m-%d")
+        except Exception:
+            return raw[:10]
+
+    @staticmethod
+    def _resolve_exm_id(underlying, exchange):
+        exch = str(exchange).upper()
+        if str(underlying).upper() in ("SENSEX", "BANKEX") or exch == "BFO":
+            return "BSE"
+        if exch == "MCX":
+            return "MCX"
+        return "NSE"
+
+    def resolve_option_contract(self, underlying, exchange, expiry, strike, option_type):
+        """
+        Resolve (security_id: int, custom_symbol: str) directly from Dhan's instrument
+        master — no dependency on custom CE/PE SECURITY_ID columns in get_option_chain().
+        """
+        df = self._get_instrument_df()
+        sym = str(underlying).upper()
+        exm_id = self._resolve_exm_id(sym, exchange)
+        opt_type = str(option_type).upper()
+        exp_iso = self._normalize_expiry(expiry)
+        strike_f = float(strike)
+
+        opt_df = df[
+            (df["SEM_EXM_EXCH_ID"] == exm_id)
+            & (df["SEM_INSTRUMENT_NAME"].isin(["OPTIDX", "OPTFUT", "OPTSTK"]))
+            & (df["SEM_OPTION_TYPE"] == opt_type)
+            & (df["SEM_TRADING_SYMBOL"].str.startswith(sym + "-", na=False))
+        ]
+        if opt_df.empty:
+            raise ValueError(
+                "No option contracts in instrument master for {}/{} {}".format(sym, exm_id, opt_type)
+            )
+
+        # Match expiry date (YYYY-MM-DD prefix of SEM_EXPIRY_DATE) and strike price
+        exp_match = opt_df[opt_df["SEM_EXPIRY_DATE"].astype(str).str.slice(0, 10) == exp_iso]
+        if exp_match.empty:
+            raise ValueError(
+                "No contracts for {} {} expiry={} in instrument master".format(sym, opt_type, exp_iso)
+            )
+
+        strikes_num = pd.to_numeric(exp_match["SEM_STRIKE_PRICE"], errors="coerce")
+        strike_match = exp_match[(strikes_num - strike_f).abs() < 0.01]
+        if strike_match.empty:
+            raise ValueError(
+                "Strike {} not found for {} {} expiry={}".format(strike, sym, opt_type, exp_iso)
+            )
+
+        row = strike_match.iloc[-1]
+        return int(row["SEM_SMST_SECURITY_ID"]), str(row["SEM_CUSTOM_SYMBOL"])
+
     def get_security_name(self, security_id):
         """Convert numeric security ID → tradingSymbol string."""
         df    = self._get_instrument_df()
@@ -133,17 +191,37 @@ class DhanBroker:
             return None
         return result
 
-    def get_lot_size_from_chain(self, underlying, oc):
+    def get_lot_size_from_chain(self, underlying, oc, exchange="INDEX", expiry=None):
         """
-        Derive lot size from a symbol found in the option chain.
-        Picks the first available CE symbol from the chain and calls get_lot_size().
+        Derive lot size for *underlying* using the instrument master + option chain.
+        Works with stock Dhan_Tradehull (does NOT require CE/PE SECURITY_ID columns).
         """
-        ce_ids = oc["CE SECURITY_ID"].dropna()
-        if ce_ids.empty:
-            raise ValueError("No CE entries in option chain for {}".format(underlying))
-        first_id = int(ce_ids.iloc[0])
-        time.sleep(PAUSE_BETWEEN_CALLS)
-        symbol   = self.get_security_name(first_id)
+        if oc is None or not isinstance(oc, pd.DataFrame) or oc.empty:
+            raise ValueError("Empty or invalid option chain for {}".format(underlying))
+        if "Strike Price" not in oc.columns:
+            raise ValueError(
+                "Option chain missing 'Strike Price' column for {} (columns: {})".format(
+                    underlying, list(oc.columns)
+                )
+            )
+
+        strike = float(oc["Strike Price"].dropna().iloc[0])
+        if expiry:
+            _, symbol = self.resolve_option_contract(underlying, exchange, expiry, strike, "CE")
+        else:
+            # Fallback if called without expiry: pick first active contract for this underlying
+            df = self._get_instrument_df()
+            sym = str(underlying).upper()
+            exm_id = self._resolve_exm_id(sym, exchange)
+            match = df[
+                (df["SEM_EXM_EXCH_ID"] == exm_id)
+                & (df["SEM_INSTRUMENT_NAME"].isin(["OPTIDX", "OPTFUT", "OPTSTK"]))
+                & (df["SEM_TRADING_SYMBOL"].str.startswith(sym + "-", na=False))
+            ]
+            if match.empty:
+                raise ValueError("No option contracts found for {}".format(underlying))
+            symbol = str(match.iloc[0]["SEM_CUSTOM_SYMBOL"])
+
         time.sleep(PAUSE_BETWEEN_CALLS)
         return int(self.tsl.get_lot_size(tradingsymbol=symbol))
 
@@ -164,7 +242,7 @@ class DhanBroker:
         Returns (atm_strike: int, option_chain_df: DataFrame).
         expiry: integer — 1=nearest, 2=next, etc.
         Kwarg is capital 'U': Underlying= (exact library requirement).
-        DataFrame columns: Strike Price, CE/PE SECURITY_ID, CE/PE Delta, CE/PE OI, CE/PE LTP
+        DataFrame columns: Strike Price, CE/PE Delta, CE/PE OI, CE/PE LTP (stock Dhan_Tradehull)
         """
         time.sleep(PAUSE_BETWEEN_CALLS)
         return self.tsl.get_option_chain(

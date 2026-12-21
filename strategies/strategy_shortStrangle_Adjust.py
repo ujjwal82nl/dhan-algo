@@ -104,14 +104,14 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             strategy_name=self.NAME,
             legs=[
                 {
-                    "security_id": int(ce_row["CE SECURITY_ID"]),
+                    "strike":      int(ce_row["Strike Price"]),
                     "option_type": "CE",
                     "transaction": "SELL",
                     "ltp":         ce_ltp,
                     "lots":        lots,
                 },
                 {
-                    "security_id": int(pe_row["PE SECURITY_ID"]),
+                    "strike":      int(pe_row["Strike Price"]),
                     "option_type": "PE",
                     "transaction": "SELL",
                     "ltp":         pe_ltp,
@@ -256,9 +256,10 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             return False, None, None, None
 
         new_strike = int(new_row["Strike Price"])
-        new_sec_id = int(new_row["{} SECURITY_ID".format(roll_side)])
         new_ltp    = float(new_row["{} LTP".format(roll_side)])
-        new_symbol = broker.get_security_name(new_sec_id)
+        _, new_symbol = broker.resolve_option_contract(
+            trade.instrument, trade.exchange, profit_leg.expiry, new_strike, roll_side
+        )
 
         # ── Straddle guard — dispatch to STRADDLE_ACTION ───────────────
         if roll_side == "CE":
@@ -285,9 +286,10 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
                 return False, None, None, None
             row_data   = straddle_row.iloc[0]
             new_strike = straddle_strike
-            new_sec_id = int(row_data["{} SECURITY_ID".format(roll_side)])
             new_ltp    = float(row_data["{} LTP".format(roll_side)])
-            new_symbol = broker.get_security_name(new_sec_id)
+            _, new_symbol = broker.resolve_option_contract(
+                trade.instrument, trade.exchange, profit_leg.expiry, new_strike, roll_side
+            )
 
         # ── Exchange for order placement ───────────────────────────────
         order_exchange = (

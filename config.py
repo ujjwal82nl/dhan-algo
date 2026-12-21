@@ -99,7 +99,7 @@ STRADDLE_ACTION    = "hold"      # "hold" | "reset_next_expiry"
 ORDER_PRODUCT_TYPE = "MARGIN"    # Default product type for F&O orders ("MARGIN" | "MIS")
 
 # ── Timing (IST) ──────────────────────────────────────────────────
-MARKET_OPEN            = "09:00"
+MARKET_OPEN            = "09:15"   # Wait for NSE live market open before scanning option chains
 MARKET_CLOSE           = "15:32"   # Extended past 15:30 so Phase-3 (15:25) & square-off (15:30) run
 SCAN_INTERVAL_SECONDS  = 120
 

@@ -226,7 +226,7 @@ class IntradayShortSellStrategy(BaseStrategy):
             legs=[
                 # ── Hedge (protection) legs — BUY ──────────────────
                 {
-                    "security_id": int(far_ce_row["CE SECURITY_ID"]),
+                    "strike":      int(far_ce_row["Strike Price"]),
                     "option_type": "CE",
                     "transaction": "BUY",
                     "ltp":         far_ce_ltp,
@@ -234,7 +234,7 @@ class IntradayShortSellStrategy(BaseStrategy):
                     "role":        "hedge_ce",       # extra key read by check_and_adjust
                 },
                 {
-                    "security_id": int(far_pe_row["PE SECURITY_ID"]),
+                    "strike":      int(far_pe_row["Strike Price"]),
                     "option_type": "PE",
                     "transaction": "BUY",
                     "ltp":         far_pe_ltp,
@@ -243,7 +243,7 @@ class IntradayShortSellStrategy(BaseStrategy):
                 },
                 # ── Short legs — SELL with SL ───────────────────────
                 {
-                    "security_id": int(otm6_ce["CE SECURITY_ID"]),
+                    "strike":      int(otm6_ce["Strike Price"]),
                     "option_type": "CE",
                     "transaction": "SELL",
                     "ltp":         otm6_ce_ltp,
@@ -252,7 +252,7 @@ class IntradayShortSellStrategy(BaseStrategy):
                     "place_sl":    True,             # signal to options_bot to place SL order
                 },
                 {
-                    "security_id": int(otm6_pe["PE SECURITY_ID"]),
+                    "strike":      int(otm6_pe["Strike Price"]),
                     "option_type": "PE",
                     "transaction": "SELL",
                     "ltp":         otm6_pe_ltp,
@@ -422,14 +422,21 @@ class IntradayShortSellStrategy(BaseStrategy):
         atm_pe_ltp = float(atm_pe["PE LTP"])
 
         lots = self.cfg.get("MAX_LOTS_PER_TRADE", config.MAX_LOTS_PER_TRADE)
+        expiry = trade.legs[0].expiry if trade.legs else ""
+        _, atm_ce_symbol = broker.resolve_option_contract(
+            trade.instrument, trade.exchange, expiry, atm_strike, "CE"
+        )
+        _, atm_pe_symbol = broker.resolve_option_contract(
+            trade.instrument, trade.exchange, expiry, atm_strike, "PE"
+        )
         ce_leg, ce_sl_id = self._place_short_with_sl(
             trade, broker,
-            symbol     = broker.get_security_name(int(atm_ce["CE SECURITY_ID"])),
+            symbol     = atm_ce_symbol,
             ltp        = atm_ce_ltp,
             option_type= "CE",
             strike     = atm_strike,
             lots       = lots,
-            expiry     = trade.legs[0].expiry if trade.legs else "",
+            expiry     = expiry,
             role       = "short_ce",
         )
         if ce_leg is None:
@@ -437,12 +444,12 @@ class IntradayShortSellStrategy(BaseStrategy):
 
         pe_leg, pe_sl_id = self._place_short_with_sl(
             trade, broker,
-            symbol     = broker.get_security_name(int(atm_pe["PE SECURITY_ID"])),
+            symbol     = atm_pe_symbol,
             ltp        = atm_pe_ltp,
             option_type= "PE",
             strike     = atm_strike,
             lots       = lots,
-            expiry     = trade.legs[0].expiry if trade.legs else "",
+            expiry     = expiry,
             role       = "short_pe",
         )
         if pe_leg is None:

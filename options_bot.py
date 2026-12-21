@@ -173,14 +173,37 @@ class OptionsBot:
         num_strikes = cfg.get("NUM_STRIKES", config.NUM_STRIKES)
 
         # Option chain: exchange string comes from strategy config
-        atm_strike, oc = self.broker.get_option_chain(
+        result = self.broker.get_option_chain(
             underlying  = instrument,
             exchange    = exchange,
             expiry      = idx,
             num_strikes = num_strikes,
         )
-        expiry   = self.broker.get_expiry_list(instrument, exchange)[idx]
-        lot_size = self.broker.get_lot_size_from_chain(instrument, oc)
+        if not isinstance(result, tuple) or len(result) != 2:
+            logger.warning("[%s/%s][%s] Option chain unavailable (got %s) — skipping cycle",
+                           instrument, exchange, strategy.NAME, type(result).__name__)
+            return
+        atm_strike, oc = result
+        if oc is None or not hasattr(oc, "columns") or oc.empty:
+            logger.warning("[%s/%s][%s] Option chain is empty — skipping cycle",
+                           instrument, exchange, strategy.NAME)
+            return
+        if "Strike Price" not in oc.columns:
+            logger.warning(
+                "[%s/%s][%s] Option chain missing 'Strike Price' column (got %s) — skipping cycle",
+                instrument, exchange, strategy.NAME, list(oc.columns),
+            )
+            return
+
+        exp_list = self.broker.get_expiry_list(instrument, exchange)
+        if not exp_list:
+            logger.warning("[%s/%s][%s] Expiry list unavailable — skipping cycle",
+                           instrument, exchange, strategy.NAME)
+            return
+        expiry   = exp_list[idx] if idx < len(exp_list) else exp_list[-1]
+        lot_size = self.broker.get_lot_size_from_chain(
+            instrument, oc, exchange=exchange, expiry=expiry
+        )
 
         logger.info("[%s/%s][%s] ATM=%s | Expiry=%s (idx=%d)",
                     instrument, exchange, strategy.NAME, atm_strike, expiry, idx)
@@ -222,8 +245,16 @@ class OptionsBot:
         strategy_product_type = cfg.get("PRODUCT_TYPE", getattr(strategy, "PRODUCT_TYPE", None))
 
         for leg_def in signal.legs:
-            sec_id = leg_def["security_id"]
-            symbol = self.broker.get_security_name(sec_id)
+            if leg_def.get("strike") is not None:
+                strike = int(leg_def["strike"])
+                sec_id, symbol = self.broker.resolve_option_contract(
+                    instrument, exchange, expiry, strike, leg_def["option_type"]
+                )
+            else:
+                # Backwards compatibility if a custom strategy passes security_id directly
+                sec_id = leg_def["security_id"]
+                symbol = self.broker.get_security_name(sec_id)
+                strike = 0
             qty    = leg_def["lots"] * lot_size
             ltp    = leg_def.get("ltp", 0.0)
             txn    = leg_def["transaction"]   # "SELL" or "BUY"
@@ -248,11 +279,6 @@ class OptionsBot:
                 return
 
             fill = self.broker.get_executed_price(order_id, paper_ltp=ltp)
-
-            col_sid = "CE SECURITY_ID" if leg_def["option_type"] == "CE" \
-                      else "PE SECURITY_ID"
-            match  = oc[oc[col_sid] == sec_id]
-            strike = int(match["Strike Price"].iloc[0]) if not match.empty else 0
 
             trade.legs.append(OptionLeg(
                 symbol        = symbol,
