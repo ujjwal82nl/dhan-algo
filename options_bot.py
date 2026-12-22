@@ -172,6 +172,14 @@ class OptionsBot:
         idx = expiry_index if expiry_index is not None else cfg.get("EXPIRY_INDEX", config.EXPIRY_INDEX)
         num_strikes = cfg.get("NUM_STRIKES", config.NUM_STRIKES)
 
+        # Check entry eligibility BEFORE fetching option chain to avoid wasted API calls
+        daily_loss = compute_daily_loss(self.closed_trades)
+        ef = EntryFilter(self.open_trades, daily_loss)
+        ok, reason = ef.can_enter(instrument, strategy.NAME)
+        if not ok:
+            logger.info("[%s][%s] SKIP: %s", instrument, strategy.NAME, reason)
+            return
+
         # Option chain: exchange string comes from strategy config
         result = self.broker.get_option_chain(
             underlying  = instrument,
@@ -207,13 +215,6 @@ class OptionsBot:
 
         logger.info("[%s/%s][%s] ATM=%s | Expiry=%s (idx=%d)",
                     instrument, exchange, strategy.NAME, atm_strike, expiry, idx)
-
-        daily_loss = compute_daily_loss(self.closed_trades)
-        ef = EntryFilter(self.open_trades, daily_loss)
-        ok, reason = ef.can_enter(instrument, strategy.NAME)
-        if not ok:
-            logger.info("[%s][%s] SKIP: %s", instrument, strategy.NAME, reason)
-            return
 
         context = {
             "instrument":    instrument,

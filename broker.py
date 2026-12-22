@@ -15,7 +15,7 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-PAUSE_BETWEEN_CALLS = 0.5   # seconds — to avoid hitting rate limits in live mode
+PAUSE_BETWEEN_CALLS = 1.2   # seconds — Dhan quote/option-chain APIs are capped at 1 req/sec
 
 # ── Paper trading helpers ───────────────────────────────────────────
 
