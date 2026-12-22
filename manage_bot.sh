@@ -23,7 +23,9 @@ PYTHON_BIN="${PYTHON_BIN:-$SCRIPT_DIR/.venv/bin/python}"
 BOT_SCRIPT="$SCRIPT_DIR/options_bot.py"
 REPORT_SCRIPT="$SCRIPT_DIR/generate_report.py"
 REPORT_ARGS="${REPORT_ARGS:-}"
+LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-20}"   # Archive & compress logs after this many distinct trading days
 LOG_DIR="$SCRIPT_DIR/logs"
+ARCHIVE_DIR="$LOG_DIR/archive"
 PID_FILE="$LOG_DIR/options_bot.pid"
 CONSOLE_LOG="$LOG_DIR/options_bot_console.log"
 MANAGE_LOG="$LOG_DIR/manage_bot.log"
@@ -203,6 +205,33 @@ generate_report() {
     fi
 }
 
+archive_logs() {
+    local today_str
+    today_str="$(date '+%Y-%m-%d')"
+    mkdir -p "$ARCHIVE_DIR"
+
+    local log_file
+    for log_file in "$LOG_DIR/options_bot.log" "$CONSOLE_LOG"; do
+        if [[ ! -s "$log_file" ]]; then
+            continue
+        fi
+
+        local day_count
+        day_count="$(grep -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2}' "$log_file" 2>/dev/null | sort -u | wc -l | tr -d '[:space:]')"
+        if [[ -n "$day_count" && "$day_count" -ge "$LOG_RETENTION_DAYS" ]]; then
+            local base_name archive_path
+            base_name="$(basename "$log_file" .log)"
+            archive_path="$ARCHIVE_DIR/${base_name}_${today_str}.log.gz"
+            if gzip -c "$log_file" > "$archive_path"; then
+                : > "$log_file"
+                log "Archived $log_file ($day_count trading days >= $LOG_RETENTION_DAYS) -> $archive_path"
+            else
+                log "WARN: Failed to archive $log_file"
+            fi
+        fi
+    done
+}
+
 case "${1:-}" in
     start)
         start_bot
@@ -210,6 +239,7 @@ case "${1:-}" in
     stop)
         stop_bot
         generate_report
+        archive_logs
         ;;
     restart)
         stop_bot
