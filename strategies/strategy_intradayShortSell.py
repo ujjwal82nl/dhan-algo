@@ -59,8 +59,7 @@ EXCHANGE       = "NSE"       # OpenAlgo exchange string for NIFTY options
 OC_EXCHANGE    = "NSE_INDEX" # OpenAlgo exchange for option chain / quotes
 NIFTY_STEP     = 50          # Strike increment for NIFTY
 OTM6_STEPS     = 6           # Steps from ATM for Phase-1 shorts
-FAR_OTM_LTP    = 5.0         # Target LTP for far-OTM hedge legs
-FAR_OTM_RANGE  = (3.0, 8.0)  # Acceptable LTP band for far-OTM selection
+FAR_OTM_RANGE  = (3.0, 8.0)  # Fallback LTP band if instrument not in FAR_OTM_RANGE_BY_INSTRUMENT
 SL_MAX_INR     = 2000        # Absolute cap on SL value per leg
 SL_PCT         = 0.50        # SL = 50% of entry premium
 
@@ -176,7 +175,6 @@ class IntradayShortSellStrategy(BaseStrategy):
         step = 50 if instrument == "NIFTY" else 100
         otm_steps = self.cfg.get("OTM_STEPS", OTM6_STEPS)
         lots = self.cfg.get("MAX_LOTS_PER_TRADE", config.MAX_LOTS_PER_TRADE)
-        far_otm_ltp = self.cfg.get("FAR_OTM_LTP", FAR_OTM_LTP)
         otm6_ce_strike = atm_strike + otm_steps * step
         otm6_pe_strike = atm_strike - otm_steps * step
 
@@ -197,8 +195,11 @@ class IntradayShortSellStrategy(BaseStrategy):
         far_pe_row = self._find_far_otm(oc, "PE", atm_strike, instrument)
 
         if far_ce_row is None or far_pe_row is None:
-            logger.error("[%s][%s] Cannot find far-OTM hedge strikes with LTP ≈ %.1f",
-                         instrument, STRATEGY_NAME, far_otm_ltp)
+            far_range = self.cfg.get("FAR_OTM_RANGE_BY_INSTRUMENT", {}).get(
+                instrument, self.cfg.get("FAR_OTM_RANGE", FAR_OTM_RANGE)
+            )
+            logger.error("[%s][%s] Cannot find far-OTM hedge strikes with LTP in %s",
+                         instrument, STRATEGY_NAME, far_range)
             return None
 
         otm6_ce_ltp = float(otm6_ce["CE LTP"])
@@ -740,9 +741,10 @@ class IntradayShortSellStrategy(BaseStrategy):
         """
         ltp_col = "{} LTP".format(option_type)
         step = 50 if instrument == "NIFTY" else 100
-        far_otm_range = self.cfg.get("FAR_OTM_RANGE", FAR_OTM_RANGE)
+        range_map = self.cfg.get("FAR_OTM_RANGE_BY_INSTRUMENT", {})
+        far_otm_range = range_map.get(instrument, self.cfg.get("FAR_OTM_RANGE", FAR_OTM_RANGE))
 
-        for steps in range(10, 25):
+        for steps in range(10, 30):
             if option_type == "CE":
                 strike = atm_strike + steps * step
             else:

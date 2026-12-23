@@ -47,8 +47,7 @@ flowchart LR
 | `MAX_LOTS_PER_TRADE` | `2` | Lots per leg |
 | `UNDERLYINGS_BY_WEEKDAY` | Mon/Tue/Fri `NIFTY`, Wed/Thu `SENSEX` | Weekday → list of `(instrument, exchange)` pairs |
 | `OTM_STEPS` | `6` | Strike steps from ATM for Phase-1 shorts |
-| `FAR_OTM_LTP` | `5.0` | Target LTP (₹) for far-OTM hedges |
-| `FAR_OTM_RANGE` | `(3.0, 8.0)` | Acceptable LTP band (₹) when scanning OTM-10 to OTM-24 |
+| `FAR_OTM_RANGE_BY_INSTRUMENT` | `NIFTY: (3.0, 8.0)` · `SENSEX: (15.0, 20.0)` | Per-instrument LTP band (₹) for far-OTM hedges (OTM-10 to OTM-29) |
 | `SL_PCT` | `0.50` | Per-leg SL percentage (50% of entry price) |
 | `SL_MAX_INR` | `2000` | Absolute SL cap per short leg (₹) |
 | `PHASE1_TIME` / `PHASE1_END` | `(9, 16)` / `(9, 20)` | Phase-1 entry window (IST), safe for 120s scan intervals |

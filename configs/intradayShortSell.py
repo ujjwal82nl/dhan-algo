@@ -20,9 +20,11 @@ UNDERLYINGS_BY_WEEKDAY = {
 }
 
 # ── Strike Selection ──────────────────────────────────────────────
-OTM_STEPS     = 6              # Steps from ATM for Phase-1 short legs
-FAR_OTM_LTP   = 5.0            # Target LTP for far-OTM hedge legs
-FAR_OTM_RANGE = (3.0, 8.0)     # Acceptable LTP band for far-OTM hedges
+OTM_STEPS = 6                  # Steps from ATM for Phase-1 short legs
+FAR_OTM_RANGE_BY_INSTRUMENT = {
+    "NIFTY":  (3.0, 8.0),
+    "SENSEX": (15.0, 20.0),
+}
 
 # ── Risk / Stop-Loss ──────────────────────────────────────────────
 SL_PCT     = 0.50              # SL = 50% of entry premium per unit
