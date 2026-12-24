@@ -35,6 +35,7 @@ REPORTS_DIR  = BASE_DIR / "reports"
 OPEN_FILE    = DATA_DIR / "open_positions.csv"
 HISTORY_FILE = DATA_DIR / "trade_history.csv"
 DAILY_FILE   = DATA_DIR / "daily_summary.csv"
+ADJUST_FILE  = DATA_DIR / "adjustments.csv"
 
 # ── Colour palette ─────────────────────────────────────────────────────
 CLR_PROFIT   = "#2ecc71"
@@ -390,7 +391,79 @@ def _fmt_pct(val):
         return str(val)
 
 
-def build_history_table(hist):
+def _load_adjustments():
+    """Load data/adjustments.csv grouped by trade_id."""
+    if not ADJUST_FILE.exists():
+        return {}
+    df = pd.read_csv(ADJUST_FILE)
+    if df.empty or "trade_id" not in df.columns:
+        return {}
+    grouped = {}
+    for tid, grp in df.groupby("trade_id"):
+        grouped[str(tid)] = grp.to_dict("records")
+    return grouped
+
+
+def _build_adj_subrow(adj_list, colspan, row_id, trade_is_straddle=False):
+    """Render a hidden expandable sub-row with all adjustments for a trade."""
+    total_booked = sum(float(r.get("booked_pnl", 0) or 0) for r in adj_list)
+    sub_rows = ""
+    for idx, r in enumerate(adj_list):
+        booked = float(r.get("booked_pnl", 0) or 0)
+        raw_straddle = str(r.get("is_straddle", "")).strip().lower()
+        if raw_straddle in ("true", "false"):
+            is_strad = (raw_straddle == "true")
+        else:
+            # Legacy CSVs without is_straddle column: mark last roll if trade is at straddle
+            is_strad = trade_is_straddle and (idx == len(adj_list) - 1)
+        straddle_badge = "Yes" if is_strad else "No"
+        sub_rows += (
+            "<tr>"
+            "<td>#{adj_num}</td>"
+            "<td>{ts}</td>"
+            "<td>{side}</td>"
+            "<td>{c_sym} @ &#x20B9;{c_exit:.2f} (entry &#x20B9;{c_ent:.2f})</td>"
+            "<td>{n_sym} @ &#x20B9;{n_ent:.2f}</td>"
+            "<td>{booked}</td>"
+            "<td>{straddle}</td>"
+            "</tr>"
+        ).format(
+            adj_num=idx + 1,
+            ts=r.get("timestamp", ""),
+            side=r.get("rolled_side", ""),
+            c_sym=r.get("closed_symbol", ""),
+            c_exit=float(r.get("closed_exit_premium", 0) or 0),
+            c_ent=float(r.get("closed_entry_price", 0) or 0),
+            n_sym=r.get("new_symbol", ""),
+            n_ent=float(r.get("new_entry_price", 0) or 0),
+            booked=_fmt_pnl(booked),
+            straddle=straddle_badge,
+        )
+
+    return (
+        '<tr id="{row_id}" class="adj-detail-row" style="display:none;background:rgba(52,152,219,0.06)">'
+        '<td colspan="{colspan}" style="padding:10px 16px;">'
+        '<div style="font-size:11px;color:{muted};margin-bottom:6px;font-weight:600;">'
+        'Adjustments ({count}) &mdash; Total Booked P&amp;L: {total}'
+        '</div>'
+        '<table class="data-table" style="font-size:12px;margin:0;">'
+        '<thead><tr>'
+        '<th>Adj #</th><th>Timestamp</th><th>Side</th>'
+        '<th>Closed Leg</th><th>New Leg</th><th>Booked P&amp;L</th><th>Straddle</th>'
+        '</tr></thead>'
+        '<tbody>{sub_rows}</tbody>'
+        '</table></td></tr>'
+    ).format(
+        row_id=row_id,
+        colspan=colspan,
+        muted=CLR_MUTED,
+        count=len(adj_list),
+        total=_fmt_pnl(total_booked),
+        sub_rows=sub_rows,
+    )
+
+
+def build_history_table(hist, adj_map=None):
     if hist.empty:
         return "<p style='color:{};padding:20px'>No closed trades yet.</p>".format(CLR_MUTED)
 
@@ -417,14 +490,24 @@ def build_history_table(hist):
     # Only show columns that exist in this CSV (graceful for old files without exchange)
     available = [(c, h) for c, h in cols_show if c in df.columns]
 
+    adj_map = adj_map or {}
     rows_html = ""
-    for _, row in df.iterrows():
+    for idx, (_, row) in enumerate(df.iterrows()):
+        tid     = str(row.get("trade_id", ""))
+        adj_list = adj_map.get(tid, [])
+        row_id  = "hist-adj-{}".format(idx)
         pnl_val = float(row.get("pnl", 0) or 0)
         row_bg  = "rgba(46,204,113,0.05)" if pnl_val >= 0 else "rgba(231,76,60,0.05)"
         cells   = ""
         for col, _ in available:
             val = row.get(col, "")
-            if col == "pnl":
+            if col == "trade_id" and adj_list:
+                val = (
+                    '<button type="button" class="adj-toggle" '
+                    'onclick="toggleAdj(\'{rid}\', this)" '
+                    'title="Show {cnt} adjustment(s)">&#x25B6; {cnt}</button> {tid}'
+                ).format(rid=row_id, cnt=len(adj_list), tid=val)
+            elif col == "pnl":
                 val = _fmt_pnl(val)
             elif col == "pnl_pct":
                 val = _fmt_pct(val)
@@ -440,6 +523,11 @@ def build_history_table(hist):
                     pass
             cells += "<td>{}</td>".format(val)
         rows_html += '<tr style="background:{}">{}</tr>'.format(row_bg, cells)
+        if adj_list:
+            ce_s = row.get("ce_strike", 0)
+            pe_s = row.get("pe_strike", 0)
+            at_strad = bool(ce_s and pe_s and str(ce_s) == str(pe_s))
+            rows_html += _build_adj_subrow(adj_list, len(available), row_id, trade_is_straddle=at_strad)
 
     headers = "".join("<th>{}</th>".format(h) for _, h in available)
     return """
@@ -451,7 +539,7 @@ def build_history_table(hist):
 </div>""".format(headers, rows_html)
 
 
-def build_open_table(opens):
+def build_open_table(opens, adj_map=None):
     if opens.empty:
         return "<p style='color:{};padding:20px'>No open positions.</p>".format(CLR_MUTED)
 
@@ -480,12 +568,22 @@ def build_open_table(opens):
     ]
     available = [(c, h) for c, h in cols_show if c in df.columns]
 
+    adj_map = adj_map or {}
     rows_html = ""
-    for _, row in df.iterrows():
+    for idx, (_, row) in enumerate(df.iterrows()):
+        tid      = str(row.get("trade_id", ""))
+        adj_list = adj_map.get(tid, [])
+        row_id   = "open-adj-{}".format(idx)
         cells = ""
         for col, _ in available:
             val = row.get(col, "")
-            if col in ("total_credit", "ce_entry_premium", "pe_entry_premium"):
+            if col == "trade_id" and adj_list:
+                val = (
+                    '<button type="button" class="adj-toggle" '
+                    'onclick="toggleAdj(\'{rid}\', this)" '
+                    'title="Show {cnt} adjustment(s)">&#x25B6; {cnt}</button> {tid}'
+                ).format(rid=row_id, cnt=len(adj_list), tid=val)
+            elif col in ("total_credit", "ce_entry_premium", "pe_entry_premium"):
                 try:
                     val = "&#x20B9;{:,.0f}".format(float(val))
                 except (ValueError, TypeError):
@@ -497,6 +595,11 @@ def build_open_table(opens):
                     pass
             cells += "<td>{}</td>".format(val)
         rows_html += "<tr>{}</tr>".format(cells)
+        if adj_list:
+            ce_s = row.get("ce_strike", 0)
+            pe_s = row.get("pe_strike", 0)
+            at_strad = bool(ce_s and pe_s and str(ce_s) == str(pe_s))
+            rows_html += _build_adj_subrow(adj_list, len(available), row_id, trade_is_straddle=at_strad)
 
     headers = "".join("<th>{}</th>".format(h) for _, h in available)
     return """
@@ -618,6 +721,12 @@ body {{
   .chart-grid.cols-2 {{ grid-template-columns: 1fr; }}
   .cards {{ grid-template-columns: repeat(2, 1fr); }}
 }}
+.adj-toggle {{
+  background: rgba(52,152,219,0.18); color: #5dade2; border: 1px solid #3498db;
+  border-radius: 4px; padding: 1px 6px; font-size: 11px; cursor: pointer;
+  margin-right: 6px;
+}}
+.adj-toggle:hover {{ background: rgba(52,152,219,0.35); }}
 </style>
 </head>
 <body>
@@ -687,9 +796,21 @@ body {{
 </div>
 
 <script>
+function toggleAdj(rowId, btn) {{
+  const row = document.getElementById(rowId);
+  if (!row) return;
+  const open = row.style.display === "none";
+  row.style.display = open ? "" : "none";
+  const count = btn.textContent.replace(/[^0-9]/g, "");
+  btn.innerHTML = (open ? "&#x25BC; " : "&#x25B6; ") + count;
+}}
 function filterTable() {{
   const q = document.getElementById("hist-search").value.toLowerCase();
-  document.querySelectorAll("#history-table tbody tr").forEach(row => {{
+  document.querySelectorAll("#history-table > tbody > tr").forEach(row => {{
+    if (row.classList.contains("adj-detail-row")) {{
+      row.style.display = "none";
+      return;
+    }}
     row.style.display = row.textContent.toLowerCase().includes(q) ? "" : "none";
   }});
 }}
@@ -705,6 +826,7 @@ def build_report(output_path, mode_filter=None, strategy_filter=None,
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     hist, daily, opens = load_data(mode_filter, strategy_filter, exchange_filter)
+    adj_map = _load_adjustments()
     stats = build_summary_stats(hist, opens)
 
     # Mode badge
@@ -760,8 +882,8 @@ def build_report(output_path, mode_filter=None, strategy_filter=None,
         chart_dist       = _fig_html(chart_pnl_distribution(hist)),
         chart_pie        = _fig_html(chart_win_loss_pie(hist)),
         strategy_table   = build_strategy_summary_table(hist),
-        open_table       = build_open_table(opens),
-        history_table    = build_history_table(hist),
+        open_table       = build_open_table(opens, adj_map),
+        history_table    = build_history_table(hist, adj_map),
     )
 
     output_path.write_text(html, encoding="utf-8")
