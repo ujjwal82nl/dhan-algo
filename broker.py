@@ -57,8 +57,30 @@ def get_tsl_client(method="pin_totp"):
     
     if method == "pin_totp":
         creds = config["dhan_config"]
-        # return Tradehull(creds["client_code"], creds["access_token"])
-        return Tradehull(ClientCode=creds["client_code"], totp_secret=creds["totp_secret"], pin=creds["pin"], mode="pin_totp")
+        last_err = None
+        for attempt in (1, 2):
+            try:
+                tsl = Tradehull(
+                    ClientCode=creds["client_code"],
+                    totp_secret=creds["totp_secret"],
+                    pin=creds["pin"],
+                    mode="pin_totp",
+                )
+                if hasattr(tsl, "instrument_df") and tsl.instrument_df is not None:
+                    return tsl
+                logger.warning("Dhan login attempt %d incomplete (missing instrument_df)", attempt)
+            except Exception as e:
+                last_err = e
+                logger.warning("Dhan login attempt %d failed: %s", attempt, e)
+            if attempt == 1:
+                time.sleep(5)
+
+        try:
+            import telegram_notifier as tg
+            tg.send_message("🚨 <b>Dhan Login Failed</b>\nCheck logs/options_bot.log — bot exiting.")
+        except Exception:
+            pass
+        raise RuntimeError(f"Dhan pin_totp login failed after 2 attempts: {last_err}")
     elif method == "access_token":
         creds = config["dhan_token"]
         return Tradehull(ClientCode=creds["client_code"], access_token=creds["access_token"])
