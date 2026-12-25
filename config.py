@@ -53,6 +53,7 @@ ACTIVE_STRATEGIES = [
     "intradayShortSell",
     "shortStrangle_Adjust",
     "shortStrangle",
+    "hniStrategy",
 ]
 
 # Legacy single-strategy reference (kept for backwards compatibility)

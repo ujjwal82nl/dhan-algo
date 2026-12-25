@@ -188,11 +188,13 @@ def build_symbol(instrument, strike, option_type, expiry):
 def _build_registry():
     from strategies.strategy_shortStrangle        import ShortStrangleStrategy
     from strategies.strategy_shortStrangle_Adjust import ShortStrangleAdjustStrategy
-    from strategies.strategy_intradayShortSell import IntradayShortSellStrategy
+    from strategies.strategy_intradayShortSell    import IntradayShortSellStrategy
+    from strategies.strategy_hniStrategy          import HniStrategy
     return {
         ShortStrangleStrategy.NAME:       ShortStrangleStrategy,
         ShortStrangleAdjustStrategy.NAME: ShortStrangleAdjustStrategy,
         IntradayShortSellStrategy.NAME:   IntradayShortSellStrategy,
+        HniStrategy.NAME:                 HniStrategy,
     }
 
 
