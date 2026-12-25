@@ -103,6 +103,21 @@ MARKET_OPEN            = "09:15"   # Wait for NSE live market open before scanni
 MARKET_CLOSE           = "15:32"   # Extended past 15:30 so Phase-3 (15:25) & square-off (15:30) run
 SCAN_INTERVAL_SECONDS  = 120
 
+# NSE / BSE market holidays (YYYY-MM-DD) — bot skips all API/LTP calls on these dates
+MARKET_HOLIDAYS = {
+    "2026-12-25",  # Christmas
+    "2027-01-26",  # Republic Day (Tue)
+    "2027-03-10",  # Eid-Ul-Fitr / Ramzan Eid (Wed)
+    "2027-03-22",  # Holi (Mon)
+    "2027-03-26",  # Good Friday (Fri)
+    "2027-04-14",  # Dr. Baba Saheb Ambedkar Jayanti (Wed)
+    "2027-04-15",  # Shri Ram Navami (Thu)
+    "2027-04-19",  # Shri Mahavir Jayanti (Mon)
+    "2027-05-17",  # Bakri Eid (Mon)
+    "2027-06-16",  # Moharram (Wed)
+    "2027-10-29",  # Diwali Laxmi Pujan - Muhurat Trading (Fri)
+}
+
 # ── Paper Trading ─────────────────────────────────────────────────
 PAPER_TRADING = True
 

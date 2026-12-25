@@ -44,8 +44,13 @@ logger = logging.getLogger(__name__)
 # ── Helpers ────────────────────────────────────────────────────────
 
 def is_market_open():
+    today = date.today()
+    if today.weekday() >= 5:
+        return False
+    if today.strftime("%Y-%m-%d") in getattr(config, "MARKET_HOLIDAYS", set()):
+        return False
     now = datetime.now().strftime("%H:%M")
-    print (f"Now: {now} | Market Hours: {config.MARKET_OPEN} - {config.MARKET_CLOSE}")
+    print(f"Now: {now} | Market Hours: {config.MARKET_OPEN} - {config.MARKET_CLOSE}")
     return config.MARKET_OPEN <= now <= config.MARKET_CLOSE
 
 
