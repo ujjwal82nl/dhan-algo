@@ -46,8 +46,18 @@ def main():
     bal = broker.get_available_balance()
     print(f"[1/4] Login OK | Available Balance: Rs. {bal:,.2f}")
 
-    # Resolve NIFTY option chain & pick a far-OTM CE
-    atm, oc = broker.get_option_chain("NIFTY", "INDEX", expiry=1, num_strikes=20)
+    # Resolve NIFTY option chain & pick a far-OTM CE (retry on transient rate limit)
+    result = None
+    for attempt in range(1, 4):
+        result = broker.get_option_chain("NIFTY", "INDEX", expiry=1, num_strikes=20)
+        if isinstance(result, tuple) and len(result) == 2 and result[1] is not None and not result[1].empty:
+            break
+        print(f"      Option chain attempt {attempt}/3 returned None, retrying in 2s...")
+        time.sleep(2)
+    if not isinstance(result, tuple) or len(result) != 2 or result[1] is None or result[1].empty:
+        print("FAILED: Option chain unavailable after 3 attempts.")
+        sys.exit(1)
+    atm, oc = result
     exp_list = broker.get_expiry_list("NIFTY", "INDEX")
     expiry = exp_list[1] if len(exp_list) > 1 else exp_list[0]
     lot_size = broker.get_lot_size_from_chain("NIFTY", oc, exchange="INDEX", expiry=expiry)
