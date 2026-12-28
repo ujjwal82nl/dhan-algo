@@ -25,6 +25,7 @@ from broker import DhanBroker, get_tsl_client
 
 def main():
     parser = argparse.ArgumentParser(description="Safe live-order smoke test (zero-fill LIMIT)")
+    parser.add_argument("--instrument", choices=["NIFTY", "SENSEX"], default="NIFTY", help="Index to test (default: NIFTY)")
     parser.add_argument("--test-slm", action="store_true", help="Also test STOPMARKET (SL-M) order + cancel")
     parser.add_argument("--product", choices=["MIS", "MARGIN"], default="MIS", help="Product type (default: MIS)")
     args = parser.parse_args()
@@ -46,10 +47,12 @@ def main():
     bal = broker.get_available_balance()
     print(f"[1/4] Login OK | Available Balance: Rs. {bal:,.2f}")
 
-    # Resolve NIFTY option chain & pick a far-OTM CE (retry on transient rate limit)
+    # Resolve option chain & pick a far-OTM CE (retry on transient rate limit)
+    inst = args.instrument
+    order_exch = "BFO" if inst == "SENSEX" else "NFO"
     result = None
     for attempt in range(1, 4):
-        result = broker.get_option_chain("NIFTY", "INDEX", expiry=1, num_strikes=20)
+        result = broker.get_option_chain(inst, "INDEX", expiry=1, num_strikes=20)
         if isinstance(result, tuple) and len(result) == 2 and result[1] is not None and not result[1].empty:
             break
         print(f"      Option chain attempt {attempt}/3 returned None, retrying in 2s...")
@@ -58,13 +61,13 @@ def main():
         print("FAILED: Option chain unavailable after 3 attempts.")
         sys.exit(1)
     atm, oc = result
-    exp_list = broker.get_expiry_list("NIFTY", "INDEX")
+    exp_list = broker.get_expiry_list(inst, "INDEX")
     expiry = exp_list[1] if len(exp_list) > 1 else exp_list[0]
-    lot_size = broker.get_lot_size_from_chain("NIFTY", oc, exchange="INDEX", expiry=expiry)
+    lot_size = broker.get_lot_size_from_chain(inst, oc, exchange="INDEX", expiry=expiry)
 
     far_strike = int(oc["Strike Price"].max())
-    sec_id, symbol = broker.resolve_option_contract("NIFTY", "INDEX", expiry, far_strike, "CE")
-    print(f"[2/4] Resolved NIFTY: {symbol} (sec_id={sec_id}, lot_size={lot_size}, expiry={expiry})")
+    sec_id, symbol = broker.resolve_option_contract(inst, "INDEX", expiry, far_strike, "CE")
+    print(f"[2/4] Resolved {inst}: {symbol} (sec_id={sec_id}, lot_size={lot_size}, expiry={expiry}, exch={order_exch})")
 
     # Test 1: Zero-fill LIMIT BUY @ Rs. 0.50
     order_id = None
@@ -74,7 +77,7 @@ def main():
             quantity=lot_size,
             order_type="LIMIT",
             price=0.50,
-            exchange="NFO",
+            exchange=order_exch,
             trade_type=args.product,
         )
         if not order_id:
