@@ -22,6 +22,7 @@ cd "$SCRIPT_DIR"
 PYTHON_BIN="${PYTHON_BIN:-$SCRIPT_DIR/.venv/bin/python}"
 BOT_SCRIPT="$SCRIPT_DIR/options_bot.py"
 REPORT_SCRIPT="$SCRIPT_DIR/generate_report.py"
+INTRADAY_REPORT_SCRIPT="$SCRIPT_DIR/generate_intraday_pnl_report.py"
 REPORT_ARGS="${REPORT_ARGS:-}"
 LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-20}"   # Archive & compress logs after this many distinct trading days
 LOG_DIR="$SCRIPT_DIR/logs"
@@ -202,6 +203,15 @@ generate_report() {
         log "SUCCESS: Report generated at $SCRIPT_DIR/reports/report_$(date '+%Y-%m-%d').html"
     else
         log "WARN: Report generation failed (see $MANAGE_LOG)."
+    fi
+
+    if [[ -f "$INTRADAY_REPORT_SCRIPT" ]]; then
+        log "Generating intraday PnL report..."
+        if "$PYTHON_BIN" "$INTRADAY_REPORT_SCRIPT" >> "$MANAGE_LOG" 2>&1; then
+            log "SUCCESS: Intraday PnL report generated at $SCRIPT_DIR/reports/intraday_pnl_report.html"
+        else
+            log "WARN: Intraday PnL report generation failed (see $MANAGE_LOG)."
+        fi
     fi
 }
 
