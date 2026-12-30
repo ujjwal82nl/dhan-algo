@@ -6,6 +6,7 @@ data/
 data_backup/
 chartink_reports/
 Study/
+.last_backup
 
 # ── Generated reports ─────────────────────────────────────────────
 *.html
