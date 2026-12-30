@@ -20,7 +20,7 @@ State stored on the Trade object:
 
 import logging
 import time
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 # strategy_base is a sibling file inside this package
 from strategies.strategy_base import BaseStrategy, EntrySignal
@@ -146,6 +146,12 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         now = datetime.now()
         if now.weekday() == 4 and (now.hour, now.minute) >= (15, 16):
             return True, "{}_friday_expiry_close".format(STRATEGY_NAME)
+
+        # If Friday is a market holiday, move the Friday time exit to Thursday (>= 15:16)
+        if now.weekday() == 3 and (now.hour, now.minute) >= (15, 16):
+            tomorrow_str = (now.date() + timedelta(days=1)).strftime("%Y-%m-%d")
+            if tomorrow_str in getattr(config, "MARKET_HOLIDAYS", set()):
+                return True, "{}_thursday_pre_holiday_close".format(STRATEGY_NAME)
 
         # Also close on the contract's own expiry day (>= 15:16) or if past expiry
         for leg in trade.legs:
