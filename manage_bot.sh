@@ -232,6 +232,28 @@ archive_logs() {
     done
 }
 
+cleanup_backed_up_files() {
+    local backup_marker="$SCRIPT_DIR/.last_backup"
+    if [[ ! -f "$backup_marker" ]]; then
+        return 0
+    fi
+
+    local removed_count=0
+    local target_dir
+    for target_dir in "$ARCHIVE_DIR" "$SCRIPT_DIR/reports"; do
+        if [[ -d "$target_dir" ]]; then
+            while IFS= read -r -d '' old_file; do
+                rm -f "$old_file"
+                removed_count=$((removed_count + 1))
+            done < <(find "$target_dir" -type f ! -newer "$backup_marker" -print0 2>/dev/null)
+        fi
+    done
+
+    if [[ "$removed_count" -gt 0 ]]; then
+        log "Cleaned up $removed_count backed-up file(s) older than .last_backup"
+    fi
+}
+
 case "${1:-}" in
     start)
         start_bot
@@ -240,6 +262,7 @@ case "${1:-}" in
         stop_bot
         generate_report
         archive_logs
+        cleanup_backed_up_files
         ;;
     restart)
         stop_bot
