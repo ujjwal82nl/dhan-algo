@@ -3,7 +3,8 @@
 # ─────────────────────────────────────────────────────────────────
 
 # Set ENABLED = True to run alongside other strategies in the same bot process
-ENABLED = False
+ENABLED       = False
+PAPER_TRADING = True         # True = paper trading | False = live orders for this strategy
 
 # ── Broker / Instrument ───────────────────────────────────────────
 PRODUCT_TYPE       = "MARGIN"  # Positional F&O product type

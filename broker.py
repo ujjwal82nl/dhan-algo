@@ -307,15 +307,16 @@ class DhanBroker:
 
     def place_order(self, tradingsymbol, transaction_type, quantity,
                     order_type="MARKET", price=0, trigger_price=0,
-                    exchange="NFO", trade_type=None):
+                    exchange="NFO", trade_type=None, paper_trading=None):
         """
         Live: sends order via tsl.order_placement(), returns real orderId.
         Paper: returns a random 9-digit fake orderId, no order sent.
         """
         import config
+        is_paper = config.PAPER_TRADING if paper_trading is None else bool(paper_trading)
         resolved_trade_type = self._resolve_trade_type(exchange, trade_type)
 
-        if config.PAPER_TRADING:
+        if is_paper:
             fake_id = generate_random()
             logger.info("[PAPER] %s %s qty=%d (%s/%s) -> fake orderId=%s",
                         transaction_type, tradingsymbol, quantity, exchange, resolved_trade_type, fake_id)
@@ -338,25 +339,28 @@ class DhanBroker:
         return order_id
 
     def place_sell_order(self, tradingsymbol, quantity,
-                         order_type="MARKET", price=0, trigger_price=0, exchange="NFO", trade_type=None):
+                         order_type="MARKET", price=0, trigger_price=0, exchange="NFO",
+                         trade_type=None, paper_trading=None):
         """Convenience wrapper: sell (write) an option."""
         time.sleep(PAUSE_BETWEEN_CALLS)
         return self.place_order(tradingsymbol, "SELL", quantity,
                                 order_type=order_type, price=price, trigger_price=trigger_price,
-                                exchange=exchange, trade_type=trade_type)
+                                exchange=exchange, trade_type=trade_type, paper_trading=paper_trading)
 
     def place_buy_order(self, tradingsymbol, quantity,
-                        order_type="MARKET", price=0, trigger_price=0, exchange="NFO", trade_type=None):
+                        order_type="MARKET", price=0, trigger_price=0, exchange="NFO",
+                        trade_type=None, paper_trading=None):
         """Convenience wrapper: buy back (close) a short option."""
         time.sleep(PAUSE_BETWEEN_CALLS)
         return self.place_order(tradingsymbol, "BUY", quantity,
                                 order_type=order_type, price=price, trigger_price=trigger_price,
-                                exchange=exchange, trade_type=trade_type)
+                                exchange=exchange, trade_type=trade_type, paper_trading=paper_trading)
 
-    def cancel_order(self, order_id):
+    def cancel_order(self, order_id, paper_trading=None):
         """Cancel a pending order by ID."""
         import config
-        if config.PAPER_TRADING:
+        is_paper = config.PAPER_TRADING if paper_trading is None else bool(paper_trading)
+        if is_paper:
             logger.info("[PAPER] Cancelled orderId=%s", order_id)
             return "CANCELLED"
         time.sleep(PAUSE_BETWEEN_CALLS)
@@ -366,10 +370,11 @@ class DhanBroker:
             logger.error("Got error in cancel_order for %s: %s", order_id, e)
             return None
 
-    def get_order_status(self, order_id):
+    def get_order_status(self, order_id, paper_trading=None):
         """Get the status of an order (e.g. TRADED, CANCELLED)."""
         import config
-        if config.PAPER_TRADING:
+        is_paper = config.PAPER_TRADING if paper_trading is None else bool(paper_trading)
+        if is_paper:
             return "PENDING"
         time.sleep(PAUSE_BETWEEN_CALLS)
         try:
@@ -384,14 +389,15 @@ class DhanBroker:
             logger.error("Got error in get_order_status for %s: %s", order_id, e)
             return "ERROR"
 
-    def get_executed_price(self, order_id, paper_ltp=None):
+    def get_executed_price(self, order_id, paper_ltp=None, paper_trading=None):
         """
         Live: tsl.get_executed_price(orderid=...) — kwarg is 'orderid', no underscore.
         Paper: returns paper_ltp (the LTP we already have from the option chain),
                so fill price = the last known market price at order time.
         """
         import config
-        if config.PAPER_TRADING:
+        is_paper = config.PAPER_TRADING if paper_trading is None else bool(paper_trading)
+        if is_paper:
             fill = paper_ltp if paper_ltp is not None else 0.0
             logger.info("[PAPER] Simulated fill for orderId=%s: Rs.%.2f", order_id, fill)
             return fill

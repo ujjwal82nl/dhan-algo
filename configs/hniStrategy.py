@@ -2,8 +2,10 @@
 #  Strategy Config: hniStrategy (Weekly NIFTY 1:3:2 Call Ratio Spread)
 # ─────────────────────────────────────────────────────────────────
 
-# Set ENABLED = True when ready to run in paper/live mode
-ENABLED = True
+# Set ENABLED       = True
+PAPER_TRADING = True         # True = paper trading | False = live orders for this strategy when ready to run in paper/live mode
+ENABLED       = True
+PAPER_TRADING = True         # True = paper trading | False = live orders for this strategy
 
 # ── Broker / Instrument ───────────────────────────────────────────
 PRODUCT_TYPE       = "MARGIN"
