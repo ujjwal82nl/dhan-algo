@@ -172,7 +172,7 @@ class OptionsBot:
 
     # ── Entry ──────────────────────────────────────────────────────────
 
-    def try_entry(self, strategy, instrument, exchange, expiry_index=None):
+    def try_entry(self, strategy, instrument, exchange, expiry_index=None, extra_context=None):
         """
         Fetch market data for *instrument* on *exchange* using *strategy*'s own
         config file, call strategy.entry_criteria(), and place orders.
@@ -237,6 +237,8 @@ class OptionsBot:
             "broker":        self.broker,
             "config":        cfg,
         }
+        if extra_context:
+            context.update(extra_context)
 
         signal = strategy.entry_criteria(context)
         if signal is None:
@@ -527,6 +529,19 @@ class OptionsBot:
                 self.closed_trades.append(trade)
                 tracker.close_position(trade, exit_reason=reason)
                 tg.notify_trade_closed(trade, exit_reason=reason, mode=mode_str)
+
+                # Roll into next expiry immediately when closed by a time exit
+                if any(tag in reason for tag in ("friday_expiry_close", "thursday_pre_holiday_close", "expiry_day_close")):
+                    next_exp_idx = expiry_idx + 1
+                    logger.info("[%s][%s] Time exit rollover -> entering next expiry (idx=%d)",
+                                trade.trade_id, strategy.NAME, next_exp_idx)
+                    self.try_entry(
+                        strategy,
+                        trade.instrument,
+                        trade.exchange,
+                        expiry_index=next_exp_idx,
+                        extra_context={"allow_reentry_on_time_exit": True},
+                    )
 
     # ── Daily summary ──────────────────────────────────────────────
 

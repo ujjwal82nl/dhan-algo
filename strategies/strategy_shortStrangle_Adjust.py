@@ -51,7 +51,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         open_trades = context["open_trades"]
 
         no_entry_day = self.cfg.get("STRADDLE_NO_ENTRY_WEEKDAY", 4)
-        if datetime.now().weekday() == no_entry_day:
+        if not context.get("allow_reentry_on_time_exit") and datetime.now().weekday() == no_entry_day:
             logger.info("[%s][%s] Skipping new entry on blocked weekday (%s)",
                         instrument, STRATEGY_NAME, datetime.now().strftime("%A"))
             return None
