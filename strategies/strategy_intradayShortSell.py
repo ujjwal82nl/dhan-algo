@@ -746,14 +746,20 @@ class IntradayShortSellStrategy(BaseStrategy):
 
     def _find_far_otm(self, oc, option_type, atm_strike, instrument):
         """
-        Scan outward from OTM-10 to find the first strike whose LTP
-        falls within FAR_OTM_RANGE (3–8). Returns the option chain row
-        or None if not found.
+        Scan outward from OTM-10 to OTM-29 to find the first strike whose LTP
+        falls within the instrument's target band. If none lands strictly inside,
+        fall back to the strike closest to the band midpoint (<= 2x upper bound).
         """
         ltp_col = "{} LTP".format(option_type)
         step = 50 if instrument == "NIFTY" else 100
         range_map = self.cfg.get("FAR_OTM_RANGE_BY_INSTRUMENT", {})
         far_otm_range = range_map.get(instrument, self.cfg.get("FAR_OTM_RANGE", FAR_OTM_RANGE))
+        low, high = far_otm_range
+        midpoint = (low + high) / 2.0
+        max_cap = high * 2.0
+
+        best_fallback = None
+        best_dist = float("inf")
 
         for steps in range(10, 30):
             if option_type == "CE":
@@ -766,10 +772,23 @@ class IntradayShortSellStrategy(BaseStrategy):
                 continue
 
             ltp = float(row.iloc[0][ltp_col])
-            if far_otm_range[0] <= ltp <= far_otm_range[1]:
+            if low <= ltp <= high:
                 logger.info("[intradayShortSell] Far-OTM %s: strike=%d LTP=%.1f",
                             option_type, strike, ltp)
                 return row.iloc[0]
+
+            if 0 < ltp <= max_cap:
+                dist = abs(ltp - midpoint)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_fallback = row.iloc[0]
+
+        if best_fallback is not None:
+            logger.info(
+                "[intradayShortSell] Far-OTM %s (closest fallback to %.1f): strike=%d LTP=%.1f",
+                option_type, midpoint, int(best_fallback["Strike Price"]), float(best_fallback[ltp_col]),
+            )
+            return best_fallback
 
         return None
 
