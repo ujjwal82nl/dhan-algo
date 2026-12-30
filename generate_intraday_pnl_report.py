@@ -174,6 +174,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .pos { color: #2ecc71; }
   .neg { color: #e74c3c; }
   .chart-box { background: #1e2130; border: 1px solid #2d3348; border-radius: 10px; padding: 14px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+  .tab-btn { background: #1e2130; color: #8892a4; border: 1px solid #2d3348;
+             border-radius: 8px; padding: 9px 18px; font-size: 13px; font-weight: 600;
+             cursor: pointer; transition: all 0.15s; }
+  .tab-btn:hover { color: #e0e0e0; border-color: #4a5578; }
+  .tab-btn.active { background: #3498db; color: #ffffff; border-color: #3498db; }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
 </style>
 </head>
 <body>
@@ -181,6 +189,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <h1>Intraday Strategy P&amp;L Explorer</h1>
   <div class="sub">Parsed from Strategy Snapshot logs (120s intervals)</div>
 
+  <div class="tabs">
+    <button class="tab-btn active" id="tab-btn-intraday" onclick="switchTab('intraday')">Intraday View</button>
+    <button class="tab-btn" id="tab-btn-positional" onclick="switchTab('positional')">Positional Strategy</button>
+  </div>
+
+  <div class="tab-panel active" id="tab-intraday">
   <div class="controls">
     <div class="ctrl-group">
       <label for="sel-strategy">Strategy</label>
@@ -211,6 +225,40 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="chart-box">
     <div id="pnl-chart" style="height:520px;"></div>
   </div>
+  </div>
+
+  <div class="tab-panel" id="tab-positional">
+  <div class="controls">
+    <div class="ctrl-group">
+      <label for="pos-sel-strategy">Strategy</label>
+      <select id="pos-sel-strategy" onchange="onPosStrategyChange()"></select>
+    </div>
+    <div class="ctrl-group">
+      <label for="pos-sel-trade">Trade ID</label>
+      <select id="pos-sel-trade" onchange="renderPosChart()"></select>
+    </div>
+    <div class="ctrl-group">
+      <label for="pos-sel-mode">Line View</label>
+      <select id="pos-sel-mode" onchange="renderPosChart()">
+        <option value="both">Combined + Each Leg</option>
+        <option value="combined">Combined P&amp;L Only</option>
+        <option value="legs">Each Leg Only</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="lbl">First Snapshot P&amp;L</div><div class="val" id="pos-kpi-open">-</div></div>
+    <div class="kpi"><div class="lbl">Peak P&amp;L</div><div class="val" id="pos-kpi-peak">-</div></div>
+    <div class="kpi"><div class="lbl">Lowest P&amp;L</div><div class="val" id="pos-kpi-low">-</div></div>
+    <div class="kpi"><div class="lbl">Latest / EOD P&amp;L</div><div class="val" id="pos-kpi-close">-</div></div>
+    <div class="kpi"><div class="lbl">Snapshots</div><div class="val" id="pos-kpi-count">-</div></div>
+  </div>
+
+  <div class="chart-box">
+    <div id="pos-pnl-chart" style="height:520px;"></div>
+  </div>
+  </div>
 </div>
 
 <script>
@@ -219,6 +267,36 @@ const DATA = __DATA_JSON__;
 const selStrategy = document.getElementById("sel-strategy");
 const selDate = document.getElementById("sel-date");
 const selMode = document.getElementById("sel-mode");
+const posSelStrategy = document.getElementById("pos-sel-strategy");
+const posSelTrade = document.getElementById("pos-sel-trade");
+const posSelMode = document.getElementById("pos-sel-mode");
+
+const POS_DATA = {};
+Object.keys(DATA).forEach(strat => {
+  POS_DATA[strat] = {};
+  Object.keys(DATA[strat]).sort().forEach(day => {
+    DATA[strat][day].forEach(p => {
+      const tid = p.trade_id || "UNKNOWN";
+      if (!POS_DATA[strat][tid]) POS_DATA[strat][tid] = [];
+      POS_DATA[strat][tid].push(p);
+    });
+  });
+  Object.keys(POS_DATA[strat]).forEach(tid => {
+    POS_DATA[strat][tid].sort((a, b) => a.ts.localeCompare(b.ts));
+  });
+});
+
+function switchTab(tab) {
+  document.getElementById("tab-btn-intraday").classList.toggle("active", tab === "intraday");
+  document.getElementById("tab-btn-positional").classList.toggle("active", tab === "positional");
+  document.getElementById("tab-intraday").classList.toggle("active", tab === "intraday");
+  document.getElementById("tab-positional").classList.toggle("active", tab === "positional");
+  if (tab === "positional") {
+    Plotly.Plots.resize("pos-pnl-chart");
+  } else {
+    Plotly.Plots.resize("pnl-chart");
+  }
+}
 
 function fmtRs(v) {
   const sign = v >= 0 ? "+" : "-";
@@ -248,8 +326,13 @@ function init() {
     opt.value = s;
     opt.textContent = s;
     selStrategy.appendChild(opt);
+    const posOpt = document.createElement("option");
+    posOpt.value = s;
+    posOpt.textContent = s;
+    posSelStrategy.appendChild(posOpt);
   });
   onStrategyChange();
+  onPosStrategyChange();
 }
 
 function onStrategyChange() {
@@ -273,16 +356,58 @@ function renderChart() {
   const day = selDate.value;
   const mode = selMode.value;
   const points = (DATA[strat] && DATA[strat][day]) || [];
+  renderPnlView(
+    points, mode, `${strat} — ${day}`, "Time (IST)", "pnl-chart",
+    ["kpi-open", "kpi-peak", "kpi-low", "kpi-close", "kpi-count"]
+  );
+}
+
+function onPosStrategyChange() {
+  const strat = posSelStrategy.value;
+  const trades = Object.keys(POS_DATA[strat] || {}).sort((a, b) => {
+    const tsA = POS_DATA[strat][a][0]?.ts || "";
+    const tsB = POS_DATA[strat][b][0]?.ts || "";
+    return tsB.localeCompare(tsA);
+  });
+  posSelTrade.innerHTML = "";
+  trades.forEach(tid => {
+    const pts = POS_DATA[strat][tid];
+    const d0 = pts[0].ts.slice(0, 10);
+    const d1 = pts[pts.length - 1].ts.slice(0, 10);
+    const opt = document.createElement("option");
+    opt.value = tid;
+    opt.textContent = d0 === d1 ? `${tid} (${d0})` : `${tid} (${d0} → ${d1})`;
+    posSelTrade.appendChild(opt);
+  });
+  renderPosChart();
+}
+
+function renderPosChart() {
+  const strat = posSelStrategy.value;
+  const tid = posSelTrade.value;
+  const mode = posSelMode.value;
+  const points = (POS_DATA[strat] && POS_DATA[strat][tid]) || [];
+  if (!points.length) return;
+  const d0 = points[0].ts.slice(0, 10);
+  const d1 = points[points.length - 1].ts.slice(0, 10);
+  const span = d0 === d1 ? d0 : `${d0} to ${d1}`;
+  renderPnlView(
+    points, mode, `${strat} — ${tid} (${span})`, "Date & Time (IST)", "pos-pnl-chart",
+    ["pos-kpi-open", "pos-kpi-peak", "pos-kpi-low", "pos-kpi-close", "pos-kpi-count"]
+  );
+}
+
+function renderPnlView(points, mode, title, xTitle, chartId, kpiIds) {
   if (!points.length) return;
 
   const xs = points.map(p => p.ts);
   const combined = points.map(p => p.combined_pnl);
 
-  setKpi("kpi-open", combined[0]);
-  setKpi("kpi-peak", Math.max(...combined));
-  setKpi("kpi-low", Math.min(...combined));
-  setKpi("kpi-close", combined[combined.length - 1]);
-  setKpi("kpi-count", points.length, true);
+  setKpi(kpiIds[0], combined[0]);
+  setKpi(kpiIds[1], Math.max(...combined));
+  setKpi(kpiIds[2], Math.min(...combined));
+  setKpi(kpiIds[3], combined[combined.length - 1]);
+  setKpi(kpiIds[4], points.length, true);
 
   const traces = [];
   if (mode === "both" || mode === "combined") {
@@ -309,17 +434,17 @@ function renderChart() {
   }
 
   const layout = {
-    title: { text: `${strat} — ${day}`, font: { color: "#e0e0e0", size: 15 } },
+    title: { text: title, font: { color: "#e0e0e0", size: 15 } },
     paper_bgcolor: "#1e2130", plot_bgcolor: "#1e2130",
     font: { color: "#e0e0e0", size: 12 },
-    xaxis: { title: "Time (IST)", gridcolor: "#2d3348" },
+    xaxis: { title: xTitle, gridcolor: "#2d3348" },
     yaxis: { title: "P&L (₹)", gridcolor: "#2d3348", zeroline: true, zerolinecolor: "#8892a4" },
     legend: { orientation: "h", y: -0.18 },
     margin: { t: 45, l: 65, r: 25, b: 80 },
     hovermode: "x unified",
   };
 
-  Plotly.newPlot("pnl-chart", traces, layout, { displaylogo: false, responsive: true });
+  Plotly.newPlot(chartId, traces, layout, { displaylogo: false, responsive: true });
 }
 
 init();
