@@ -326,10 +326,12 @@ function init() {
     opt.value = s;
     opt.textContent = s;
     selStrategy.appendChild(opt);
-    const posOpt = document.createElement("option");
-    posOpt.value = s;
-    posOpt.textContent = s;
-    posSelStrategy.appendChild(posOpt);
+    if (s !== "intradayShortSell") {
+      const posOpt = document.createElement("option");
+      posOpt.value = s;
+      posOpt.textContent = s;
+      posSelStrategy.appendChild(posOpt);
+    }
   });
   onStrategyChange();
   onPosStrategyChange();
