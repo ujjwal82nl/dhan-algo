@@ -106,7 +106,11 @@ Suppose `NIFTY` lot size = `75`, trading `2 lots` (`qty = 150`):
 Checked on every cycle where no adjustment fired:
 1. **Profit target:** `trade.pnl >= total_premium_collected × PROFIT_TARGET_PCT` (`70%`).
 2. **Stop loss:** `trade.pnl <= -(total_premium_collected × STOP_LOSS_MULTIPLIER)` (`-1.5×`).
-3. **Friday close:** Friday at **`>= 15:16` IST** force-closes all open legs (`shortStrangle_Adjust_friday_expiry_close`).
+3. **Time exits (`>= 15:16` IST):**
+   - **Friday** `>= 15:16` IST (`shortStrangle_Adjust_friday_expiry_close`).
+   - **Thursday** `>= 15:16` IST if Friday is in `config.MARKET_HOLIDAYS` (`shortStrangle_Adjust_thursday_pre_holiday_close`).
+   - **Contract's own expiry day** `>= 15:16` IST (`shortStrangle_Adjust_expiry_day_close`).
+   - On any of these time exits, the bot immediately rolls into a fresh position on the **next expiry (`expiry_index + 1`)** (bypassing the Friday entry skip for that rollover).
 
 ---
 

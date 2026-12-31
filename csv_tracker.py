@@ -87,8 +87,15 @@ def _write_csv(filepath, rows, cols):
         writer.writerows(rows)
 
 def _append_csv(filepath, row, cols):
-    file_exists = filepath.exists()
+    file_exists = filepath.exists() and filepath.stat().st_size > 0
+    needs_newline = False
+    if file_exists:
+        with open(filepath, "rb") as fb:
+            fb.seek(-1, os.SEEK_END)
+            needs_newline = fb.read(1) not in (b"\n", b"\r")
     with open(filepath, "a", newline="", encoding="utf-8") as f:
+        if needs_newline:
+            f.write("\n")
         writer = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         if not file_exists:
             writer.writeheader()
@@ -161,7 +168,7 @@ def _pick_summary_legs(trade, prefer_open=True):
 
 # ── Open positions ─────────────────────────────────────────────────────
 
-def add_open_position(trade):
+def add_open_position(trade, mode=None):
     """Write a new row to open_positions.csv for a freshly opened trade."""
     _ensure_data_dir()
 
@@ -195,7 +202,7 @@ def add_open_position(trade):
         "expiry":           expiry,
         "expiry_index":     "" if getattr(trade, "expiry_index", None) is None else trade.expiry_index,
         "status":           "OPEN",
-        "mode":             "PAPER" if config.PAPER_TRADING else "LIVE",
+        "mode":             (mode or ("PAPER" if config.PAPER_TRADING else "LIVE")).upper(),
         "legs_json":        _serialize_legs(trade),
         "meta_json":        _serialize_meta(trade),
     }
@@ -386,17 +393,20 @@ def load_open_positions():
     from strategies import Trade, OptionLeg
 
     _ensure_data_dir()
-    current_mode = "PAPER" if config.PAPER_TRADING else "LIVE"
     rows   = _read_csv(OPEN_FILE)
     trades = []
 
     for row in rows:
         if row.get("status", "").upper() != "OPEN":
             continue
+        strat_name = row.get("strategy", "")
+        strat_cfg = config.load_strategy_config(strat_name) if strat_name else {}
+        strat_is_paper = strat_cfg.get("PAPER_TRADING", config.PAPER_TRADING)
+        expected_mode = "PAPER" if strat_is_paper else "LIVE"
         mode = row.get("mode", "").upper()
-        if mode and mode != current_mode:
-            logger.info("Skipping %s: Mode=%s != current=%s",
-                        row.get("trade_id"), mode, current_mode)
+        if mode and mode != expected_mode:
+            logger.info("Skipping %s (%s): Mode=%s != configured=%s",
+                        row.get("trade_id"), strat_name, mode, expected_mode)
             continue
 
         def _i(k): return int(float(row[k])) if row.get(k) not in (None, "") else 0

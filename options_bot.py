@@ -54,8 +54,12 @@ def is_market_open():
     return config.MARKET_OPEN <= now <= config.MARKET_CLOSE
 
 
-def _current_mode():
-    return "PAPER" if config.PAPER_TRADING else "LIVE"
+def _strategy_is_paper(strategy) -> bool:
+    return bool(strategy.cfg.get("PAPER_TRADING", config.PAPER_TRADING))
+
+
+def _strategy_mode(strategy) -> str:
+    return "PAPER" if _strategy_is_paper(strategy) else "LIVE"
 
 
 def compute_daily_loss(closed_trades):
@@ -168,7 +172,7 @@ class OptionsBot:
 
     # ── Entry ──────────────────────────────────────────────────────────
 
-    def try_entry(self, strategy, instrument, exchange, expiry_index=None):
+    def try_entry(self, strategy, instrument, exchange, expiry_index=None, extra_context=None):
         """
         Fetch market data for *instrument* on *exchange* using *strategy*'s own
         config file, call strategy.entry_criteria(), and place orders.
@@ -233,6 +237,8 @@ class OptionsBot:
             "broker":        self.broker,
             "config":        cfg,
         }
+        if extra_context:
+            context.update(extra_context)
 
         signal = strategy.entry_criteria(context)
         if signal is None:
@@ -249,6 +255,8 @@ class OptionsBot:
         )
 
         strategy_product_type = cfg.get("PRODUCT_TYPE", getattr(strategy, "PRODUCT_TYPE", None))
+        is_paper = _strategy_is_paper(strategy)
+        mode_str = "PAPER" if is_paper else "LIVE"
 
         for leg_def in signal.legs:
             if leg_def.get("strike") is not None:
@@ -272,11 +280,13 @@ class OptionsBot:
             if txn == "SELL":
                 order_id = self.broker.place_sell_order(symbol, qty,
                                                         exchange=order_exchange,
-                                                        trade_type=ttype)
+                                                        trade_type=ttype,
+                                                        paper_trading=is_paper)
             else:
                 order_id = self.broker.place_buy_order(symbol, qty,
                                                        exchange=order_exchange,
-                                                       trade_type=ttype)
+                                                       trade_type=ttype,
+                                                       paper_trading=is_paper)
             time.sleep(1)
 
             if not order_id:
@@ -284,7 +294,7 @@ class OptionsBot:
                              instrument, symbol)
                 return
 
-            fill = self.broker.get_executed_price(order_id, paper_ltp=ltp)
+            fill = self.broker.get_executed_price(order_id, paper_ltp=ltp, paper_trading=is_paper)
 
             trade.legs.append(OptionLeg(
                 symbol        = symbol,
@@ -303,8 +313,8 @@ class OptionsBot:
             ))
 
         self.open_trades.append(trade)
-        tracker.add_open_position(trade)
-        tg.notify_trade_opened(trade, mode=_current_mode())
+        tracker.add_open_position(trade, mode=mode_str)
+        tg.notify_trade_opened(trade, mode=mode_str)
         logger.info("[%s/%s][%s] Trade opened: %s | Credit Rs.%.0f",
                     instrument, exchange, strategy.NAME,
                     trade.trade_id, trade.total_premium_collected)
@@ -321,6 +331,8 @@ class OptionsBot:
                                trade.trade_id, trade.strategy)
                 continue
             cfg = strategy.cfg
+            is_paper = _strategy_is_paper(strategy)
+            mode_str = "PAPER" if is_paper else "LIVE"
 
             symbols = [leg.symbol for leg in trade.legs if leg.status == "OPEN"]
             if not symbols:
@@ -340,7 +352,7 @@ class OptionsBot:
                     self.open_trades.remove(trade)
                     self.closed_trades.append(trade)
                     tracker.close_position(trade, exit_reason=reason)
-                    tg.notify_trade_closed(trade, exit_reason=reason, mode=_current_mode())
+                    tg.notify_trade_closed(trade, exit_reason=reason, mode=mode_str)
                     logger.info("[%s][%s] Closed trade with no open legs: %s | P&L Rs.%.0f",
                                 trade.trade_id, strategy.NAME, reason, trade.pnl)
                 continue
@@ -418,10 +430,10 @@ class OptionsBot:
                             trade, closed_leg, new_leg,
                             adj_count   = getattr(trade, "adj_count", 1),
                             is_straddle = getattr(trade, "adj_straddle", False),
-                            mode        = _current_mode(),
+                            mode        = mode_str,
                         )
                     elif not reset_signal:
-                        tg.notify_phase_update(trade, mode=_current_mode())
+                        tg.notify_phase_update(trade, mode=mode_str)
                     if reset_signal:
                         trade.status = "CLOSED"
                         trade.exit_date = date.today()
@@ -431,7 +443,7 @@ class OptionsBot:
                             trade, exit_reason="straddle_reset_next_expiry"
                         )
                         tg.notify_trade_closed(
-                            trade, exit_reason="straddle_reset_next_expiry", mode=_current_mode()
+                            trade, exit_reason="straddle_reset_next_expiry", mode=mode_str
                         )
                         next_idx = reset_signal.get("expiry_index", expiry_idx + 1)
                         logger.info(
@@ -489,17 +501,20 @@ class OptionsBot:
                         order_id = self.broker.place_buy_order(
                             leg.symbol, leg.quantity,
                             exchange=order_exchange, trade_type=strategy_product_type,
+                            paper_trading=is_paper,
                         )
                     else:
                         order_id = self.broker.place_sell_order(
                             leg.symbol, leg.quantity,
                             exchange=order_exchange, trade_type=strategy_product_type,
+                            paper_trading=is_paper,
                         )
 
                     if order_id:
                         leg.exit_premium = self.broker.get_executed_price(
                             order_id,
                             paper_ltp=ltps.get(leg.symbol, leg.entry_price),
+                            paper_trading=is_paper,
                         )
                         leg.status = "CLOSED"
                     else:
@@ -513,7 +528,20 @@ class OptionsBot:
                 self.open_trades.remove(trade)
                 self.closed_trades.append(trade)
                 tracker.close_position(trade, exit_reason=reason)
-                tg.notify_trade_closed(trade, exit_reason=reason, mode=_current_mode())
+                tg.notify_trade_closed(trade, exit_reason=reason, mode=mode_str)
+
+                # Roll into next expiry immediately when closed by a time exit
+                if any(tag in reason for tag in ("friday_expiry_close", "thursday_pre_holiday_close", "expiry_day_close")):
+                    next_exp_idx = expiry_idx + 1
+                    logger.info("[%s][%s] Time exit rollover -> entering next expiry (idx=%d)",
+                                trade.trade_id, strategy.NAME, next_exp_idx)
+                    self.try_entry(
+                        strategy,
+                        trade.instrument,
+                        trade.exchange,
+                        expiry_index=next_exp_idx,
+                        extra_context={"allow_reentry_on_time_exit": True},
+                    )
 
     # ── Daily summary ──────────────────────────────────────────────
 
@@ -547,17 +575,16 @@ class OptionsBot:
     # ── Main loop ──────────────────────────────────────────────────
 
     def run(self):
+        modes_summary = [f"{name} ({_strategy_mode(s)})" for name, s in self.strategies.items()]
         logger.info("=" * 60)
         logger.info("  Options Selling Bot STARTED")
-        logger.info("  Mode       : %s",
-                    "*** PAPER TRADING ***" if config.PAPER_TRADING else "LIVE")
-        logger.info("  Strategies : %s", list(self.strategies.keys()))
+        logger.info("  Strategies : %s", modes_summary)
         for name, strategy in self.strategies.items():
-            logger.info("    - %s: %s | underlyings=%s",
-                        name, strategy.DESCRIPTION,
+            logger.info("    - %s [%s]: %s | underlyings=%s",
+                        name, _strategy_mode(strategy), strategy.DESCRIPTION,
                         strategy.get_active_underlyings(self.broker))
         logger.info("=" * 60)
-        tg.notify_bot_started(list(self.strategies.keys()), mode=_current_mode())
+        tg.notify_bot_started(modes_summary, mode="MIXED" if len({_strategy_mode(s) for s in self.strategies.values()}) > 1 else _strategy_mode(next(iter(self.strategies.values()))))
 
         while True:
             try:

@@ -2,7 +2,8 @@
 #  Strategy Config: intradayShortSell (Intraday 3-Phase Short Sell)
 # ─────────────────────────────────────────────────────────────────
 
-ENABLED = True
+ENABLED       = True
+PAPER_TRADING = True         # True = paper trading | False = live orders for this strategy
 
 # ── Broker / Instrument ───────────────────────────────────────────
 PRODUCT_TYPE       = "MIS"    # Intraday orders (hedges, shorts, SL-M, exits)

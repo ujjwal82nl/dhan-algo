@@ -2,8 +2,10 @@
 #  Strategy Config: shortStrangle_Adjust (Positional + Adjustments)
 # ─────────────────────────────────────────────────────────────────
 
-# Set ENABLED = True to run alongside intradayShortSell in the same bot process
-ENABLED = True
+# Set ENABLED       = True
+PAPER_TRADING = True         # True = paper trading | False = live orders for this strategy to run alongside intradayShortSell in the same bot process
+ENABLED       = True
+PAPER_TRADING = True         # True = paper trading | False = live orders for this strategy
 
 # ── Broker / Instrument ───────────────────────────────────────────
 PRODUCT_TYPE       = "MARGIN"  # Positional F&O product type

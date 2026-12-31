@@ -20,7 +20,7 @@ State stored on the Trade object:
 
 import logging
 import time
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 # strategy_base is a sibling file inside this package
 from strategies.strategy_base import BaseStrategy, EntrySignal
@@ -51,7 +51,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         open_trades = context["open_trades"]
 
         no_entry_day = self.cfg.get("STRADDLE_NO_ENTRY_WEEKDAY", 4)
-        if datetime.now().weekday() == no_entry_day:
+        if not context.get("allow_reentry_on_time_exit") and datetime.now().weekday() == no_entry_day:
             logger.info("[%s][%s] Skipping new entry on blocked weekday (%s)",
                         instrument, STRATEGY_NAME, datetime.now().strftime("%A"))
             return None
@@ -144,8 +144,29 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
                 STRATEGY_NAME, pnl, stop_loss_limit)
 
         now = datetime.now()
-        if now.weekday() == 4 and now.hour == 15 and now.minute >= 16:
+        if now.weekday() == 4 and (now.hour, now.minute) >= (15, 16):
             return True, "{}_friday_expiry_close".format(STRATEGY_NAME)
+
+        # If Friday is a market holiday, move the Friday time exit to Thursday (>= 15:16)
+        if now.weekday() == 3 and (now.hour, now.minute) >= (15, 16):
+            tomorrow_str = (now.date() + timedelta(days=1)).strftime("%Y-%m-%d")
+            if tomorrow_str in getattr(config, "MARKET_HOLIDAYS", set()):
+                return True, "{}_thursday_pre_holiday_close".format(STRATEGY_NAME)
+
+        # Also close on the contract's own expiry day (>= 15:16) or if past expiry
+        for leg in trade.legs:
+            if leg.status != "OPEN" or not leg.expiry:
+                continue
+            exp_date = None
+            for fmt in ("%Y-%m-%d", "%d%b%Y"):
+                try:
+                    exp_date = datetime.strptime(leg.expiry.strip(), fmt).date()
+                    break
+                except ValueError:
+                    continue
+            if exp_date is not None:
+                if now.date() > exp_date or (now.date() == exp_date and (now.hour, now.minute) >= (15, 16)):
+                    return True, "{}_expiry_day_close".format(STRATEGY_NAME)
 
         return False, ""
 
@@ -170,6 +191,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         adj_threshold = self.cfg.get("ADJUST_THRESHOLD", ADJUST_THRESHOLD)
         straddle_action = self.cfg.get("STRADDLE_ACTION", "hold")
         product_type = self.cfg.get("PRODUCT_TYPE", self.PRODUCT_TYPE)
+        is_paper = self.cfg.get("PAPER_TRADING", config.PAPER_TRADING)
 
         # ── Initialise state on first call ─────────────────────────────
         if not hasattr(trade, "adj_entry_premium"):
@@ -305,6 +327,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         close_order_id = broker.place_buy_order(
             profit_leg.symbol, profit_leg.quantity,
             exchange=order_exchange, trade_type=product_type,
+            paper_trading=is_paper,
         )
         if not close_order_id:
             logger.error("[%s][%s] Failed to close %s leg — aborting adjustment",
@@ -314,6 +337,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         profit_leg.exit_premium = broker.get_executed_price(
             close_order_id,
             paper_ltp=ltps.get(profit_leg.symbol, profit_leg.entry_price),
+            paper_trading=is_paper,
         )
         profit_leg.status = "CLOSED"
         time.sleep(1)
@@ -325,13 +349,14 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
         new_order_id = broker.place_sell_order(
             new_symbol, profit_leg.quantity,
             exchange=order_exchange, trade_type=product_type,
+            paper_trading=is_paper,
         )
         if not new_order_id:
             logger.error("[%s][%s] Failed to open new %s leg — adjustment incomplete",
                          trade.trade_id, STRATEGY_NAME, roll_side)
             return False, None, None, None
 
-        new_fill = broker.get_executed_price(new_order_id, paper_ltp=new_ltp)
+        new_fill = broker.get_executed_price(new_order_id, paper_ltp=new_ltp, paper_trading=is_paper)
         time.sleep(1)
 
         # ── Append new leg (retain closed leg so booked P&L is preserved) ─
@@ -390,6 +415,7 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
         )
         product_type   = self.cfg.get("PRODUCT_TYPE", self.PRODUCT_TYPE)
+        is_paper       = self.cfg.get("PAPER_TRADING", config.PAPER_TRADING)
         no_entry_day   = self.cfg.get("STRADDLE_NO_ENTRY_WEEKDAY", 4)
         is_blocked_day = (datetime.now().weekday() == no_entry_day)
 
@@ -407,11 +433,13 @@ class ShortStrangleAdjustStrategy(BaseStrategy):
             order_id = broker.place_buy_order(
                 leg.symbol, leg.quantity,
                 exchange=order_exchange, trade_type=product_type,
+                paper_trading=is_paper,
             )
             if order_id:
                 leg.exit_premium = broker.get_executed_price(
                     order_id,
                     paper_ltp=ltps.get(leg.symbol, leg.entry_price),
+                    paper_trading=is_paper,
                 )
                 leg.status = "CLOSED"
                 logger.info(

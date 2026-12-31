@@ -491,6 +491,8 @@ class IntradayShortSellStrategy(BaseStrategy):
         hedge_ce = getattr(trade, "iss_hedge_ce", None)
         hedge_pe = getattr(trade, "iss_hedge_pe", None)
 
+        is_paper     = self.cfg.get("PAPER_TRADING", config.PAPER_TRADING)
+
         order_exchange = "BFO" if trade.instrument == "SENSEX" else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
         product_type = self.cfg.get("PRODUCT_TYPE", self.PRODUCT_TYPE)
 
@@ -499,9 +501,10 @@ class IntradayShortSellStrategy(BaseStrategy):
             sell_id = broker.place_sell_order(
                 hedge_ce.symbol, hedge_ce.quantity,
                 exchange=order_exchange, trade_type=product_type,
+                paper_trading=is_paper,
             )
             if sell_id:
-                fill = broker.get_executed_price(sell_id, paper_ltp=far_ce_ltp)
+                fill = broker.get_executed_price(sell_id, paper_ltp=far_ce_ltp, paper_trading=is_paper)
                 hedge_ce.exit_premium = fill
                 hedge_ce.status       = "CLOSED"
                 logger.info("[%s][%s] Phase-3: sold far-OTM CE %s @ Rs.%.1f",
@@ -513,9 +516,10 @@ class IntradayShortSellStrategy(BaseStrategy):
             sell_id = broker.place_sell_order(
                 hedge_pe.symbol, hedge_pe.quantity,
                 exchange=order_exchange, trade_type=product_type,
+                paper_trading=is_paper,
             )
             if sell_id:
-                fill = broker.get_executed_price(sell_id, paper_ltp=far_pe_ltp)
+                fill = broker.get_executed_price(sell_id, paper_ltp=far_pe_ltp, paper_trading=is_paper)
                 hedge_pe.exit_premium = fill
                 hedge_pe.status       = "CLOSED"
                 logger.info("[%s][%s] Phase-3: sold far-OTM PE %s @ Rs.%.1f",
@@ -547,17 +551,18 @@ class IntradayShortSellStrategy(BaseStrategy):
         product_type = self.cfg.get("PRODUCT_TYPE", self.PRODUCT_TYPE)
         sl_pct       = self.cfg.get("SL_PCT", SL_PCT)
         sl_max_inr   = self.cfg.get("SL_MAX_INR", SL_MAX_INR)
+        is_paper     = self.cfg.get("PAPER_TRADING", config.PAPER_TRADING)
 
         order_exchange = "BFO" if trade.instrument == "SENSEX" else ("NFO" if trade.exchange == "INDEX" else trade.exchange)
         order_id = broker.place_sell_order(
-            symbol, qty, exchange=order_exchange, trade_type=product_type
+            symbol, qty, exchange=order_exchange, trade_type=product_type, paper_trading=is_paper
         )
         if not order_id:
             logger.error("[%s][%s] SELL order failed for %s",
                          trade.trade_id, STRATEGY_NAME, symbol)
             return None, None
 
-        fill = broker.get_executed_price(order_id, paper_ltp=ltp)
+        fill = broker.get_executed_price(order_id, paper_ltp=ltp, paper_trading=is_paper)
         time.sleep(0.5)
 
         # SL price per unit: min(SL_PCT of fill, SL_MAX_INR / qty)
@@ -600,6 +605,7 @@ class IntradayShortSellStrategy(BaseStrategy):
         try:
             order_exchange = "BFO" if "SENSEX" in symbol.upper() else "NFO"
             product_type = self.cfg.get("PRODUCT_TYPE", self.PRODUCT_TYPE)
+            is_paper     = self.cfg.get("PAPER_TRADING", config.PAPER_TRADING)
             sl_id = broker.place_buy_order(
                 tradingsymbol=symbol,
                 quantity=qty,
@@ -607,6 +613,7 @@ class IntradayShortSellStrategy(BaseStrategy):
                 trigger_price=sl_trigger,
                 exchange=order_exchange,
                 trade_type=product_type,
+                paper_trading=is_paper,
             )
             if sl_id:
                 logger.info("[%s][%s] SL-M order placed: %s trigger=%.1f",
@@ -624,12 +631,13 @@ class IntradayShortSellStrategy(BaseStrategy):
         Check whether a SL order has been triggered (filled) via Dhan Broker
         order status. If so, mark the corresponding leg as CLOSED.
         """
+        is_paper = self.cfg.get("PAPER_TRADING", config.PAPER_TRADING)
         for attr in ("iss_short_ce_sl_id", "iss_short_pe_sl_id"):
             sl_id = getattr(trade, attr, "")
             if not sl_id:
                 continue
             try:
-                order_status = broker.get_order_status(sl_id)
+                order_status = broker.get_order_status(sl_id, paper_trading=is_paper)
                 if order_status == "TRADED":
                     # Find the corresponding leg and mark it closed
                     side = "CE" if attr == "iss_short_ce_sl_id" else "PE"
@@ -643,7 +651,7 @@ class IntradayShortSellStrategy(BaseStrategy):
                             sl_price   = min(leg.entry_price * sl_pct, sl_max_inr / leg.quantity)
                             sl_trigger = round(leg.entry_price + sl_price, 1)
 
-                            fill = broker.get_executed_price(sl_id, paper_ltp=sl_trigger)
+                            fill = broker.get_executed_price(sl_id, paper_ltp=sl_trigger, paper_trading=is_paper)
                             leg.exit_premium = fill
                             leg.status       = "CLOSED"
                             logger.info(
@@ -676,9 +684,10 @@ class IntradayShortSellStrategy(BaseStrategy):
             return
 
         # Cancel pending SL order before buying back
+        is_paper = self.cfg.get("PAPER_TRADING", config.PAPER_TRADING)
         if sl_id:
             try:
-                broker.cancel_order(order_id=sl_id)
+                broker.cancel_order(order_id=sl_id, paper_trading=is_paper)
                 logger.info("[%s][%s] Cancelled SL order %s for %s",
                             trade.trade_id, STRATEGY_NAME, sl_id, leg.symbol)
             except Exception as e:
@@ -692,11 +701,13 @@ class IntradayShortSellStrategy(BaseStrategy):
         order_id = broker.place_buy_order(
             leg.symbol, leg.quantity,
             exchange=order_exchange, trade_type=product_type,
+            paper_trading=is_paper,
         )
         if order_id:
             fill           = broker.get_executed_price(
                 order_id,
-                paper_ltp=ltps.get(leg.symbol, leg.entry_price)
+                paper_ltp=ltps.get(leg.symbol, leg.entry_price),
+                paper_trading=is_paper,
             )
             leg.exit_premium = fill
             leg.status       = "CLOSED"
@@ -735,14 +746,20 @@ class IntradayShortSellStrategy(BaseStrategy):
 
     def _find_far_otm(self, oc, option_type, atm_strike, instrument):
         """
-        Scan outward from OTM-10 to find the first strike whose LTP
-        falls within FAR_OTM_RANGE (3–8). Returns the option chain row
-        or None if not found.
+        Scan outward from OTM-10 to OTM-29 to find the first strike whose LTP
+        falls within the instrument's target band. If none lands strictly inside,
+        fall back to the strike closest to the band midpoint (<= 2x upper bound).
         """
         ltp_col = "{} LTP".format(option_type)
         step = 50 if instrument == "NIFTY" else 100
         range_map = self.cfg.get("FAR_OTM_RANGE_BY_INSTRUMENT", {})
         far_otm_range = range_map.get(instrument, self.cfg.get("FAR_OTM_RANGE", FAR_OTM_RANGE))
+        low, high = far_otm_range
+        midpoint = (low + high) / 2.0
+        max_cap = high * 2.0
+
+        best_fallback = None
+        best_dist = float("inf")
 
         for steps in range(10, 30):
             if option_type == "CE":
@@ -755,10 +772,23 @@ class IntradayShortSellStrategy(BaseStrategy):
                 continue
 
             ltp = float(row.iloc[0][ltp_col])
-            if far_otm_range[0] <= ltp <= far_otm_range[1]:
+            if low <= ltp <= high:
                 logger.info("[intradayShortSell] Far-OTM %s: strike=%d LTP=%.1f",
                             option_type, strike, ltp)
                 return row.iloc[0]
+
+            if 0 < ltp <= max_cap:
+                dist = abs(ltp - midpoint)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_fallback = row.iloc[0]
+
+        if best_fallback is not None:
+            logger.info(
+                "[intradayShortSell] Far-OTM %s (closest fallback to %.1f): strike=%d LTP=%.1f",
+                option_type, midpoint, int(best_fallback["Strike Price"]), float(best_fallback[ltp_col]),
+            )
+            return best_fallback
 
         return None
 
