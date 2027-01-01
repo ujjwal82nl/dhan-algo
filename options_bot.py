@@ -492,35 +492,39 @@ class OptionsBot:
             strategy_product_type = cfg.get("PRODUCT_TYPE", getattr(strategy, "PRODUCT_TYPE", None))
 
             # Close transaction is always the opposite of the entry transaction:
-            # SELL leg → BUY to close  |  BUY leg → SELL to close
+            # Close SELL legs first (BUY to cover) before BUY hedges (SELL to close)
+            # to avoid temporary naked-short margin spikes.
             all_closed = True
-            for leg in trade.legs:
-                if leg.status == "OPEN":
-                    close_txn = "BUY" if leg.transaction == "SELL" else "SELL"
-                    if close_txn == "BUY":
-                        order_id = self.broker.place_buy_order(
-                            leg.symbol, leg.quantity,
-                            exchange=order_exchange, trade_type=strategy_product_type,
-                            paper_trading=is_paper,
-                        )
-                    else:
-                        order_id = self.broker.place_sell_order(
-                            leg.symbol, leg.quantity,
-                            exchange=order_exchange, trade_type=strategy_product_type,
-                            paper_trading=is_paper,
-                        )
+            legs_to_close = sorted(
+                (leg for leg in trade.legs if leg.status == "OPEN"),
+                key=lambda l: 0 if l.transaction == "SELL" else 1,
+            )
+            for leg in legs_to_close:
+                close_txn = "BUY" if leg.transaction == "SELL" else "SELL"
+                if close_txn == "BUY":
+                    order_id = self.broker.place_buy_order(
+                        leg.symbol, leg.quantity,
+                        exchange=order_exchange, trade_type=strategy_product_type,
+                        paper_trading=is_paper,
+                    )
+                else:
+                    order_id = self.broker.place_sell_order(
+                        leg.symbol, leg.quantity,
+                        exchange=order_exchange, trade_type=strategy_product_type,
+                        paper_trading=is_paper,
+                    )
 
-                    if order_id:
-                        leg.exit_premium = self.broker.get_executed_price(
-                            order_id,
-                            paper_ltp=ltps.get(leg.symbol, leg.entry_price),
-                            paper_trading=is_paper,
-                        )
-                        leg.status = "CLOSED"
-                    else:
-                        all_closed = False
-                        logger.error("Failed to close leg %s", leg.symbol)
-                    time.sleep(1)
+                if order_id:
+                    leg.exit_premium = self.broker.get_executed_price(
+                        order_id,
+                        paper_ltp=ltps.get(leg.symbol, leg.entry_price),
+                        paper_trading=is_paper,
+                    )
+                    leg.status = "CLOSED"
+                else:
+                    all_closed = False
+                    logger.error("Failed to close leg %s", leg.symbol)
+                time.sleep(1)
 
             if all_closed:
                 trade.status = "CLOSED"
